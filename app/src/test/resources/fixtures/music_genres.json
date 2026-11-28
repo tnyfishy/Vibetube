@@ -1,1 +1,0 @@
-{"contents": [{"gridRenderer": {"header": {"gridHeaderRenderer": {"title": {"runs": [{"text": "Moods and genres"}]}}}, "items": [{"musicNavigationButtonRenderer": {"buttonText": {"runs": [{"text": "Jazz"}]}, "clickCommand": {"browseEndpoint": {"browseId": "FEmusic_moods_and_genres_category", "params": "jazz-params"}}}}]}}]}
