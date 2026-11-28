@@ -1,5 +1,7 @@
 package vibe.tube.ui.components
 
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.BoundsTransform
 import androidx.compose.animation.SharedTransitionScope
@@ -18,9 +20,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -42,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,44 +80,60 @@ import vibe.tube.ui.theme.LocalReducedMotion
 import vibe.tube.ui.theme.Spacing
 import kotlin.math.min
 
-private val PressInSpec = spring<Float>(dampingRatio = 1f, stiffness = 1800f, visibilityThreshold = 0.0005f)
+private val PressInSpec = tween<Float>(durationMillis = 45)
 
 private val PressOutSpec = spring<Float>(dampingRatio = 0.7f, stiffness = 900f, visibilityThreshold = 0.0005f)
 
-private const val DIP_DONE = 0.004f
-
+/** Quick taps complete their dip; a held press stays dipped until release. */
 @Composable
-fun Modifier.pressScale(interactionSource: InteractionSource, pressedScale: Float = 0.96f): Modifier {
+internal fun rememberPressProgress(interactionSource: InteractionSource, enabled: Boolean = true): State<Float> {
     val reduced = LocalReducedMotion.current
-    val scale = remember { Animatable(1f) }
-    LaunchedEffect(interactionSource, reduced) {
-        if (reduced) {
-            scale.snapTo(1f)
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(interactionSource, reduced, enabled) {
+        progress.snapTo(0f)
+        if (reduced || !enabled) {
             return@LaunchedEffect
         }
         var motion: kotlinx.coroutines.Job? = null
+        var activePress: PressInteraction.Press? = null
+        var dipped = false
         interactionSource.interactions.collect { interaction ->
             when (interaction) {
-                is androidx.compose.foundation.interaction.PressInteraction.Press -> {
-                    motion?.cancel()
-                    motion = launch { scale.animateTo(pressedScale, PressInSpec) }
-                }
-                is androidx.compose.foundation.interaction.PressInteraction.Release,
-                is androidx.compose.foundation.interaction.PressInteraction.Cancel -> {
+                is PressInteraction.Press -> {
+                    activePress = interaction
+                    dipped = false
                     motion?.cancel()
                     motion = launch {
-
-                        val tapped = interaction is androidx.compose.foundation.interaction.PressInteraction.Release
-                        if (tapped && scale.value > pressedScale + DIP_DONE) scale.animateTo(pressedScale, PressInSpec)
-                        scale.animateTo(1f, PressOutSpec)
+                        progress.animateTo(1f, PressInSpec)
+                        dipped = true
+                        if (activePress == null) progress.animateTo(0f, PressOutSpec)
+                    }
+                }
+                is PressInteraction.Cancel -> if (interaction.press === activePress) {
+                    activePress = null
+                    motion?.cancel()
+                    motion = launch { progress.animateTo(0f, PressOutSpec) }
+                }
+                is PressInteraction.Release -> if (interaction.press === activePress) {
+                    activePress = null
+                    if (dipped) {
+                        motion?.cancel()
+                        motion = launch { progress.animateTo(0f, PressOutSpec) }
                     }
                 }
             }
         }
     }
+    return progress.asState()
+}
+
+@Composable
+fun Modifier.pressScale(interactionSource: InteractionSource, pressedScale: Float = 0.96f): Modifier {
+    val progress = rememberPressProgress(interactionSource)
     return graphicsLayer {
-        scaleX = scale.value
-        scaleY = scale.value
+        val scale = 1f + (pressedScale - 1f) * progress.value
+        scaleX = scale
+        scaleY = scale
     }
 }
 
@@ -119,11 +143,43 @@ fun Modifier.bouncyClickable(
     enabled: Boolean = true,
     role: Role? = Role.Button,
     pressedScale: Float = 0.97f,
+    onPressDown: (() -> Unit)? = null,
+    onPressCancel: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ): Modifier {
     val source = remember { MutableInteractionSource() }
+    val touchPreload = if (onPressDown != null && enabled) {
+        val currentPressDown = androidx.compose.runtime.rememberUpdatedState(onPressDown)
+        val currentPressCancel = androidx.compose.runtime.rememberUpdatedState(onPressCancel)
+        Modifier.pointerInput(Unit) {
+            val slop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                currentPressDown.value()
+                val startPos = down.position
+                val pointerId = down.id
+                var canceled = false
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                    if (!change.pressed) {
+                        if (event.type != PointerEventType.Release || change.isConsumed) canceled = true
+                        break
+                    }
+                    if ((change.position - startPos).getDistance() > slop) {
+                        canceled = true
+                        break
+                    }
+                }
+                if (canceled) currentPressCancel.value?.invoke()
+            }
+        }
+    } else {
+        Modifier
+    }
     return this
+        .then(touchPreload)
         .pressScale(source, pressedScale)
         .clip(shape)
         .combinedClickable(
@@ -137,14 +193,14 @@ fun Modifier.bouncyClickable(
 }
 
 @Composable
-fun Modifier.staggeredReveal(index: Int, baseDelayMs: Int = 170, stepMs: Int = 45, maxSteps: Int = 12): Modifier {
+fun Modifier.staggeredReveal(index: Int, baseDelayMs: Int = 170, stepMs: Int = 45, maxSteps: Int = 12, durationMs: Int = 320): Modifier {
     val reduced = LocalReducedMotion.current
     var shown by remember { mutableStateOf(reduced) }
     LaunchedEffect(Unit) { shown = true }
     val delayMs = if (reduced) 0 else baseDelayMs + min(index, maxSteps) * stepMs
     val progress by animateFloatAsState(
         targetValue = if (shown) 1f else 0f,
-        animationSpec = tween(durationMillis = if (reduced) 0 else 320, delayMillis = delayMs, easing = LinearOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (reduced) 0 else durationMs, delayMillis = delayMs, easing = LinearOutSlowInEasing),
         label = "reveal",
     )
     return graphicsLayer {
@@ -197,6 +253,21 @@ private const val TUCK_SCALE = 0.55f
 
 private const val SEARCH_OPEN_SPEEDUP = 1.15f * 1.15f * 1.05f
 
+/** Where the search the user tapped sits on screen: the search page grows its field out of it and shrinks back into it. */
+object SearchOrigin {
+    var bounds: androidx.compose.ui.geometry.Rect? = null
+    /** The search page is on screen (entering, open or leaving): its own magnifier stands in for the tapped one. */
+    var covered by mutableStateOf(false)
+}
+
+/** Remembers this element's place on screen as the search origin whenever it is tapped through [onTap]. */
+@Composable
+fun rememberSearchOrigin(): Pair<Modifier, () -> Unit> {
+    val bounds = remember { androidx.compose.runtime.mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    return Modifier.onGloballyPositioned { bounds.value = it.boundsInRoot() }
+        .graphicsLayer { alpha = if (SearchOrigin.covered) 0f else 1f } to { SearchOrigin.bounds = bounds.value }
+}
+
 fun searchOpenMs(baseMs: Int): Int = kotlin.math.round(baseMs / SEARCH_OPEN_SPEEDUP).toInt()
 
 fun searchCloseMs(baseMs: Int): Int = kotlin.math.round(baseMs / 1.10f).toInt()
@@ -221,6 +292,7 @@ fun SearchPill(
     val scope = rememberCoroutineScope()
     val fill = MaterialTheme.colorScheme.surfaceContainerHigh
     val tint = MaterialTheme.colorScheme.onSurfaceVariant
+    var pillBounds by remember { androidx.compose.runtime.mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     Box(
         modifier = modifier
             .zIndex(1f)
@@ -242,14 +314,10 @@ fun SearchPill(
                     )
                 }
             }
+            .onGloballyPositioned { pillBounds = it.boundsInRoot() }
             .clickable(interactionSource = source, indication = null) {
-                scope.launch {
-                    if (expansion != null && !reduced) {
-                        val remaining = 1f - expansion.value.coerceIn(0f, 1f)
-                        expansion.animateTo(1f, tween(kotlin.math.round(searchOpenMs(400) * remaining).toInt().coerceAtLeast(1), easing = RevealEase))
-                    }
-                    onClick()
-                }
+                SearchOrigin.bounds = pillBounds
+                onClick()
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -275,6 +343,7 @@ fun SearchPill(
                 val e = revealExpand(expansion?.value ?: 0f)
                 val left = revealMix(6.dp.toPx(), -expandDistance().coerceAtLeast(0f), e)
                 translationX = (left - 6.dp.toPx()) + 6.dp.toPx() * e
+                alpha = if (SearchOrigin.covered) 0f else 1f
             },
         ) {
             VIconImage(VIcon.Search, stringResource(R.string.action_search), Modifier.size(iconSize), tint = MaterialTheme.colorScheme.onSurface)
@@ -336,9 +405,9 @@ fun SearchHeaderRow(
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         if (wordmark) {
             androidx.compose.foundation.Image(
-                androidx.compose.ui.res.painterResource(R.drawable.ic_brand_mark),
+                androidx.compose.ui.res.painterResource(R.drawable.vibe_logo),
                 contentDescription = title,
-                modifier = Modifier.zIndex(1f).size(BrandMarkSize).clickable(interactionSource = null, indication = null, onClickLabel = title) { playTuck(nudge = true) }.graphicsLayer {
+                modifier = Modifier.zIndex(1f).size(BrandMarkSize).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp)).clickable(interactionSource = null, indication = null, onClickLabel = title) { playTuck(nudge = true) }.graphicsLayer {
                     alpha = 1f - ((revealExpand(expansion.value) - 0.55f) / 0.4f).coerceIn(0f, 1f)
                 },
             )
@@ -404,7 +473,6 @@ fun SearchHeaderRow(
             onClick = {
                 tuckJob?.cancel()
                 scope.launch { tuck.snapTo(0f); squash.snapTo(1f) }
-                returning = true
                 onSearch()
             },
             iconSize = HeaderGlyphSize,
@@ -427,16 +495,23 @@ fun SearchHeaderRow(
 fun HeaderSurface(
     scrolled: Boolean,
     modifier: Modifier = Modifier,
+    containerAlpha: () -> Float = { 1f },
+    /** How far the content under the header has scrolled into it, 0 to 1; when given, the header's tone follows it. */
+    scrollProgress: (() -> Float)? = null,
     content: @Composable () -> Unit,
 ) {
     val reduced = LocalReducedMotion.current
-    val tone by animateFloatAsState(if (scrolled) 1f else 0f, if (reduced) tween(0) else tween(220), label = "headerTone")
+    val animatedTone by animateFloatAsState(if (scrolled) 1f else 0f, if (reduced) tween(0) else MaterialTheme.motionScheme.fastEffectsSpec(), label = "headerTone")
+    // Scroll-linked, the raised tone fades in over the first stretch of scrolling instead of flipping at the first pixel.
+    val tone: () -> Float = { scrollProgress?.invoke()?.coerceIn(0f, 1f) ?: animatedTone }
     val surface = MaterialTheme.colorScheme.surface
     val raised = MaterialTheme.colorScheme.surfaceContainer
-    Surface(color = androidx.compose.ui.graphics.lerp(surface, raised, tone), modifier = modifier.fillMaxWidth()) {
-        androidx.compose.foundation.layout.Column(Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
-            content()
-            HorizontalDivider(Modifier.graphicsLayer { alpha = tone }, color = MaterialTheme.colorScheme.outlineVariant)
+    Box(modifier.fillMaxWidth().drawBehind { drawRect(androidx.compose.ui.graphics.lerp(surface, raised, tone()), alpha = containerAlpha().coerceIn(0f, 1f)) }) {
+        androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+            androidx.compose.foundation.layout.Column(Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
+                content()
+                HorizontalDivider(Modifier.graphicsLayer { alpha = tone() * containerAlpha().coerceIn(0f, 1f) }, color = MaterialTheme.colorScheme.outlineVariant)
+            }
         }
     }
 }

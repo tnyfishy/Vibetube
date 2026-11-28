@@ -63,6 +63,17 @@ class ShortsViewModel @Inject constructor(
 
     val comments = ShortComments(viewModelScope, provider, actions, events)
 
+    init {
+        // When a pick from a shelf ends, the tab comes back to a freshly fetched feed rather than the one under the pick.
+        viewModelScope.launch {
+            var hadPick = false
+            shorts.picked.collect { pick ->
+                if (pick == null && hadPick) controller.refresh()
+                hadPick = pick != null
+            }
+        }
+    }
+
     fun ensureMeta(video: VideoItem) {
         if (metaState.value[video.id]?.loaded == true || !inFlight.add(video.id)) return
         viewModelScope.launch {

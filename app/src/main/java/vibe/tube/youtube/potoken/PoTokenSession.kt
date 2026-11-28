@@ -53,6 +53,7 @@ class PoTokenSession(
     private val mintTimeoutMs: Long = MINT_TIMEOUT_MS,
     private val retryAfterFailureMs: Long = RETRY_AFTER_FAILURE_MS,
     private val baseUrl: String = BASE,
+    private val userAgentProvider: () -> String = { vibe.tube.youtube.player.ClientUserAgents.botGuard },
 ) : PoTokenMinter {
     private val lock = Mutex()
     private var integrity: String? = null
@@ -124,7 +125,7 @@ class PoTokenSession(
             .post(body.toRequestBody(PROTOBUF_JSON))
             .header("x-goog-api-key", API_KEY)
             .header("x-user-agent", "grpc-web-javascript/0.1")
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", userAgentProvider())
             .header("Accept", "application/json")
             .build()
         http.newCall(request).await().use { response ->
@@ -136,7 +137,7 @@ class PoTokenSession(
 
     private suspend fun fetchInterpreter(url: String): String = withContext(Dispatchers.IO) {
         val absolute = if (url.startsWith("//")) "https:$url" else url
-        val request = Request.Builder().url(absolute).header("User-Agent", USER_AGENT).build()
+        val request = Request.Builder().url(absolute).header("User-Agent", userAgentProvider()).build()
         http.newCall(request).await().use { response ->
             check(response.isSuccessful) { "interpreter http ${response.code}" }
             response.body.string()
@@ -152,8 +153,6 @@ class PoTokenSession(
         private const val GENERATE = "GenerateIT"
         private const val REQUEST_KEY = "O43z0dpjhgX20SCx4KAo"
         private const val API_KEY = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw"
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
         private val PROTOBUF_JSON = "application/json+protobuf".toMediaType()
         const val ATTEST_TIMEOUT_MS = 20_000L
         const val MINT_TIMEOUT_MS = 4_000L

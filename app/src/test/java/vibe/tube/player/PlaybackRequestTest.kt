@@ -111,6 +111,7 @@ class PlaybackRequestTest {
             context, engine, StreamResolver(client), env.manager, settings, history, store, env.provider,
             AccountActions(env.provider, env.manager) { ContentLocale("en", "US") }, UiEvents(),
             WatchHistorySync(env.provider, env.manager, settings), offline, vibe.tube.youtube.potoken.NoPoTokens,
+            vibe.tube.data.repo.YouTubeResume(env.provider, env.manager, settings),
         )
     }
 

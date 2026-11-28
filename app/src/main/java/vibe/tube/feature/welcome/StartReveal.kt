@@ -86,18 +86,18 @@ private val Expand = androidx.compose.animation.core.spring<Float>(
     visibilityThreshold = 0.0005f,
 )
 
-private const val COLOR_FADE_FROM = 0.1f
-private const val COLOR_FADE_SPAN = 0.55f
+internal const val COLOR_FADE_FROM = 0.1f
+internal const val COLOR_FADE_SPAN = 0.55f
 /** The app starts slightly zoomed in and settles to 1x as it is revealed. */
-private const val CONTENT_ZOOM = 0.15f
-private const val CONTENT_FROM = 0.12f
+internal const val CONTENT_ZOOM = 0.15f
+internal const val CONTENT_FROM = 0.12f
 
-private fun smooth(x: Float): Float {
+internal fun smooth(x: Float): Float {
     val t = x.coerceIn(0f, 1f)
     return t * t * (3f - 2f * t)
 }
 
-private class RevealShape(private val rect: RoundRect) : Shape {
+internal class RevealShape(private val rect: RoundRect) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline = Outline.Rounded(rect)
 }
 

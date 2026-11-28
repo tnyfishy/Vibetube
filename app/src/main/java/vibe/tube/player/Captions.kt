@@ -6,7 +6,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import vibe.tube.youtube.player.CaptionTrack
 
-data class CaptionCue(val startMs: Long, val endMs: Long, val text: String, val words: List<TimedWord> = emptyList()) {
+data class CaptionCue(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+    val words: List<TimedWord> = emptyList(),
+    val secondaryText: String? = null,
+) {
                                              
     fun textAt(positionMs: Long): String {
         if (words.isEmpty()) return text
@@ -18,6 +24,8 @@ data class CaptionCue(val startMs: Long, val endMs: Long, val text: String, val 
         }
     }
 }
+
+data class ActiveCaption(val primary: String, val secondary: String? = null)
 
 data class TimedWord(val atMs: Long, val text: String)
 
@@ -99,7 +107,9 @@ object VttParser {
             .let { if (trim) it.trim() else it }
 }
 
-fun List<CaptionCue>.textAt(positionMs: Long): String? {
+fun List<CaptionCue>.textAt(positionMs: Long): String? = captionAt(positionMs)?.primary
+
+fun List<CaptionCue>.captionAt(positionMs: Long): ActiveCaption? {
     if (isEmpty()) return null
     var lo = 0
     var hi = size - 1
@@ -116,9 +126,98 @@ fun List<CaptionCue>.textAt(positionMs: Long): String? {
     if (last < 0) return null
     var first = last
     while (first > 0 && last - first < 3 && this[first - 1].endMs > positionMs) first--
-    val active = (first..last).map { this[it] }.filter { it.endMs > positionMs }
-        .map { it.textAt(positionMs) }.filter { it.isNotBlank() }.distinctBy { it.trim() }
-    return active.takeIf { it.isNotEmpty() }?.joinToString("\n")
+    val activeCues = (first..last).map { this[it] }.filter { it.endMs > positionMs }
+    val primaryLines = activeCues.map { it.textAt(positionMs) }.filter { it.isNotBlank() }.distinctBy { it.trim() }
+    if (primaryLines.isEmpty()) return null
+    val secondaryLines = activeCues.mapNotNull { it.secondaryText?.takeIf(String::isNotBlank) }.distinctBy { it.trim() }
+    return ActiveCaption(
+        primary = primaryLines.joinToString("\n"),
+        secondary = secondaryLines.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+    )
+}
+
+/**
+ * Turns a caption track into whole passages, each shown at once for as long as it is being said, instead of words
+ * appearing one by one. YouTube's automatic captions come word by word with timings: they are joined into sentences,
+ * broken at sentence ends, at pauses in the speech, at commas once a line is long, and before a passage outgrows two
+ * lines. Written captions already come in phrases; a phrase that runs on into the next without a pause is joined to it.
+ */
+object CaptionSegments {
+    private const val MAX_CHARS = 84
+    private const val SOFT_CHARS = 52
+    private const val MIN_SENTENCE_CHARS = 18
+    private const val PAUSE_MS = 650L
+    private const val MAX_SPAN_MS = 7_000L
+    private const val LINGER_MS = 1_200L
+    private val sentenceEnd = Regex("""[.!?…。！？]["')\]]*$""")
+    private val softEnd = Regex("""[,;:，、]$""")
+
+    fun build(cues: List<CaptionCue>): List<CaptionCue> =
+        if (cues.any { it.words.isNotEmpty() }) fromWords(cues) else joinPhrases(cues)
+
+    private class Token(val atMs: Long, val text: String, val cueEndMs: Long)
+
+    private fun fromWords(cues: List<CaptionCue>): List<CaptionCue> {
+        val tokens = ArrayList<Token>()
+        for (cue in cues) for (w in cue.words) {
+            val t = w.text.trim()
+            if (t.isNotEmpty()) tokens += Token(w.atMs, t, cue.endMs)
+        }
+        tokens.sortBy { it.atMs }
+        if (tokens.isEmpty()) return joinPhrases(cues.map { it.copy(words = emptyList()) })
+        class Draft(val start: Long) { val text = StringBuilder(); var lastAt = start; var lastCueEnd = start }
+        val drafts = ArrayList<Draft>()
+        var cur: Draft? = null
+        for (tok in tokens) {
+            val d = cur
+            if (d != null) {
+                val len = d.text.length
+                val last = d.text.toString()
+                val split = (sentenceEnd.containsMatchIn(last) && len >= MIN_SENTENCE_CHARS) ||
+                    (tok.atMs - d.lastAt >= PAUSE_MS && len >= 12) ||
+                    (softEnd.containsMatchIn(last) && len >= SOFT_CHARS) ||
+                    len + 1 + tok.text.length > MAX_CHARS ||
+                    tok.atMs - d.start > MAX_SPAN_MS
+                if (split) cur = null
+            }
+            val draft = cur ?: Draft(tok.atMs).also { drafts += it; cur = it }
+            if (draft.text.isNotEmpty()) draft.text.append(' ')
+            draft.text.append(tok.text)
+            draft.lastAt = tok.atMs
+            draft.lastCueEnd = maxOf(draft.lastCueEnd, tok.cueEndMs)
+        }
+        return drafts.mapIndexed { i, d ->
+            val next = drafts.getOrNull(i + 1)?.start
+            val spoken = maxOf(d.lastAt + 400, minOf(d.lastCueEnd, d.lastAt + 2_500))
+            val end = if (next != null) minOf(next, spoken + LINGER_MS).coerceAtLeast(minOf(next, d.lastAt + 800)) else spoken + LINGER_MS
+            CaptionCue(d.start, end, d.text.toString())
+        }
+    }
+
+    private fun joinPhrases(cues: List<CaptionCue>): List<CaptionCue> {
+        val out = ArrayList<CaptionCue>()
+        for (cue in cues) {
+            val prev = out.lastOrNull()
+            val text = cue.text.trim()
+            if (text.isEmpty()) continue
+            val joinable = prev != null &&
+                !sentenceEnd.containsMatchIn(prev.text) &&
+                cue.startMs - prev.endMs <= 300 &&
+                cue.startMs >= prev.startMs &&
+                prev.text.length + 1 + text.length <= MAX_CHARS &&
+                cue.endMs - prev.startMs <= MAX_SPAN_MS &&
+                !dialogue(prev.text) && !dialogue(text)
+            if (joinable && prev != null) {
+                out[out.lastIndex] = CaptionCue(prev.startMs, maxOf(prev.endMs, cue.endMs), (prev.text.replace('\n', ' ') + " " + text.replace('\n', ' ')).trim())
+            } else {
+                out += cue.copy(text = text, words = emptyList())
+            }
+        }
+        return out
+    }
+
+    /** Lines marking speakers or sounds ("- Hi", "[music]") are kept as written. */
+    private fun dialogue(text: String) = text.lineSequence().any { it.trimStart().startsWith("-") || it.trimStart().startsWith("[") || it.trimStart().startsWith("♪") }
 }
 
 class CaptionLoader(private val http: OkHttpClient) {
@@ -127,7 +226,7 @@ class CaptionLoader(private val http: OkHttpClient) {
         val url = CaptionUrls.timedText(track.url, if (track.isTranslation) track.languageCode else null)
         val request = Request.Builder().url(url).header("User-Agent", userAgent).build()
         http.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) emptyList() else VttParser.parse(response.body?.string().orEmpty())
+            if (!response.isSuccessful) emptyList() else CaptionSegments.build(VttParser.parse(response.body?.string().orEmpty()))
         }
     }
 }
@@ -157,13 +256,24 @@ object CaptionPicker {
         return ordered + extra
     }
 
-    fun pick(choices: List<CaptionTrack>, wanted: String): CaptionTrack? {
+    fun sameLanguage(a: String, b: String): Boolean = base(a) == base(b)
+
+    /**
+     * The track to show when subtitles come on: one in the viewer's language when the video has it (written over
+     * automatic); otherwise the video's own language, which its automatic track names (a written track in that language
+     * over the automatic one), so AI can translate what is actually said. YouTube's machine translations are never
+     * picked on their own.
+     */
+    fun pick(all: List<CaptionTrack>, wanted: String): CaptionTrack? {
+        val originals = all.filterNot { it.isTranslation }
         val w = base(wanted)
-        val inLanguage = choices.filter { base(it.languageCode) == w }
-        return inLanguage.firstOrNull { !it.isAutoGenerated }
-            ?: inLanguage.firstOrNull { !it.isTranslation }
-            ?: inLanguage.firstOrNull()
-            ?: choices.firstOrNull { !it.isAutoGenerated }
-            ?: choices.firstOrNull { !it.isTranslation }
+        originals.firstOrNull { base(it.languageCode) == w && !it.isAutoGenerated }?.let { return it }
+        originals.firstOrNull { base(it.languageCode) == w }?.let { return it }
+        val spoken = originals.firstOrNull { it.isAutoGenerated }?.languageCode
+        if (spoken != null) {
+            return originals.firstOrNull { !it.isAutoGenerated && base(it.languageCode) == base(spoken) }
+                ?: originals.first { it.isAutoGenerated }
+        }
+        return originals.firstOrNull() ?: all.firstOrNull()
     }
 }

@@ -143,9 +143,9 @@ class InnerTubeProviderTest {
 
     @Test
     fun guestTrendingInVietnamSearchesVietnameseTopicsInsteadOfDestinationPages() = runBlocking {
-        repeat(8) { enqueueJson(Fixtures.text("search_videos.json")) }
+        repeat(3) { enqueueJson(Fixtures.text("search_videos.json")) }
         val page = provider.trending(ProviderCall(locale, null), null)
-        val requests = List(8) { server.takeRequest() }
+        val requests = List(3) { server.takeRequest() }
         assertTrue(requests.all { it.url.encodedPath.contains("/search") })
         val bodies = requests.map { Fixtures.json.parseToJsonElement(it.body!!.utf8()).jsonObject }
         assertTrue(bodies.all { it["params"]!!.jsonPrimitive.content == InnerTubeProvider.TRENDING_SEARCH_PARAMS })
@@ -156,7 +156,7 @@ class InnerTubeProviderTest {
     @Test
     fun guestTrendingFallsBackToTopicSearchesWhenTheDestinationsAreEmpty() = runBlocking {
         repeat(5) { enqueueJson("{}") }
-        repeat(8) { enqueueJson(Fixtures.text("search_videos.json")) }
+        repeat(3) { enqueueJson(Fixtures.text("search_videos.json")) }
         val page = provider.trending(ProviderCall(ContentLocale("en", "US"), null), null)
         repeat(5) { server.takeRequest() }
         val request = server.takeRequest()
@@ -351,6 +351,44 @@ class InnerTubeProviderTest {
         val second = Fixtures.json.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
         assertEquals("next-page", second["continuation"]!!.jsonPrimitive.content)
         assertNull(second["query"])
+    }
+
+    @Test
+    fun guestHomeSeedsPersistedVisitorDataAndFetchesWhatToWatch() = runBlocking {
+        var persisted: String? = null
+        val store = object : VisitorStore {
+            override fun read(): String? = persisted
+            override fun write(value: String?) { persisted = value }
+        }
+        val http = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).dns { listOf(InetAddress.getByName("127.0.0.1")) }.build()
+        val base = "http://www.youtube.com:${server.port}/".toHttpUrl()
+        val guestClient = InnerTubeClient(http, Fixtures.json, { 1_700_000_000_000L }, InnerTubeConfig(baseUrl = base, backoffMillis = 1), store)
+        val guestProvider = InnerTubeProvider(guestClient, { 1_700_000_000_000L }, "http://www.youtube.com:${server.port}/")
+
+        enqueueJson("""{"responseContext":{"visitorData":"PERSISTED_VISITOR_1"}}""")
+        enqueueJson(Fixtures.text("home_logged_in_structure.json"))
+        val page = guestProvider.guestHome(ProviderCall(locale, null), null)
+        assertEquals("PERSISTED_VISITOR_1", persisted)
+        assertEquals(4, page.items.size)
+        val visitorReq = server.takeRequest()
+        val homeReq = server.takeRequest()
+        assertEquals("/youtubei/v1/visitor_id", visitorReq.url.encodedPath)
+        assertEquals("PERSISTED_VISITOR_1", homeReq.headers["X-Goog-Visitor-Id"])
+
+        // An isolated player visitor override must not overwrite the persisted guest identity.
+        enqueueJson("""{"responseContext":{"visitorData":"ISOLATED_PLAYER_VISITOR"}}""")
+        guestClient.post("player", locale = locale, visitorOverride = "CUSTOM_VISITOR")
+        server.takeRequest()
+        assertEquals("PERSISTED_VISITOR_1", persisted)
+
+        // Next cold start restores visitorData without calling visitor_id again.
+        val restoredClient = InnerTubeClient(http, Fixtures.json, { 1_700_000_000_000L }, InnerTubeConfig(baseUrl = base, backoffMillis = 1), store)
+        val restoredProvider = InnerTubeProvider(restoredClient, { 1_700_000_000_000L }, "http://www.youtube.com:${server.port}/")
+        enqueueJson(Fixtures.text("home_logged_in_structure.json"))
+        restoredProvider.guestHome(ProviderCall(locale, null), null)
+        val restoredReq = server.takeRequest()
+        assertEquals("/youtubei/v1/browse", restoredReq.url.encodedPath)
+        assertEquals("PERSISTED_VISITOR_1", restoredReq.headers["X-Goog-Visitor-Id"])
     }
 
 }

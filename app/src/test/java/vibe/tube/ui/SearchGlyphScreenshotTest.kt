@@ -21,7 +21,10 @@ import org.robolectric.annotation.GraphicsMode
 import vibe.tube.feature.search.SearchBackGlyph
 import java.io.File
 
-/** Magnifier → back arrow: every step draws a glyph (no empty frame), saved as build/screenshots/search_glyph.png. */
+/**
+ * Magnifier → back arrow, a cross-fade: every step still draws a visible glyph (no empty frame; mid-fade ink is grey,
+ * not black), saved as build/screenshots/search_glyph.png.
+ */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -41,7 +44,7 @@ class SearchGlyphScreenshotTest {
         val cell = bmp.width / steps.size
         steps.indices.forEach { i ->
             var ink = 0
-            for (y in 0 until bmp.height) for (x in i * cell until (i + 1) * cell) if (android.graphics.Color.red(bmp.getPixel(x, y)) < 100) ink++
+            for (y in 0 until bmp.height) for (x in i * cell until (i + 1) * cell) if (android.graphics.Color.red(bmp.getPixel(x, y)) < 160) ink++
             assertTrue("step $i has ink", ink > 200)
         }
     }

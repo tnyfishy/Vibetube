@@ -30,6 +30,9 @@ import vibe.tube.player.Chapters
 import vibe.tube.ui.VIcon
 import vibe.tube.ui.components.TooltipIconButton
 import vibe.tube.ui.components.bouncyClickable
+import vibe.tube.youtube.model.best
+import vibe.tube.youtube.model.bestFor
+import androidx.compose.ui.draw.clip
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -43,10 +46,9 @@ fun ChaptersSheet(chapters: List<Chapter>, positionMs: Long, onSeek: (Long) -> U
         val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
         Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
             val dialogView = LocalView.current
-            DisposableEffect(dialogView) {
+            SideEffect {
                 val window = (dialogView.parent as? DialogWindowProvider)?.window
                 window?.let { androidx.core.view.WindowInsetsControllerCompat(it, dialogView).hide(androidx.core.view.WindowInsetsCompat.Type.systemBars()) }
-                onDispose { }
             }
             Box(Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.32f)).bouncyClickable(MaterialTheme.shapes.extraSmall, onClick = onDismiss))
@@ -63,14 +65,16 @@ fun ChaptersSheet(chapters: List<Chapter>, positionMs: Long, onSeek: (Long) -> U
         }
         return
     }
-    val video = bounds!!
+    val video = bounds
     val p = remember { Animatable(0f).apply { updateBounds(0f, 1f) } }
     val scope = rememberCoroutineScope()
     var closing by remember { mutableStateOf(false) }
     val reduced = vibe.tube.ui.theme.LocalReducedMotion.current
     val available = (height - video.bottom).coerceAtLeast(1f)
-    fun close() { if (!closing) { closing = true; scope.launch { if (!reduced) p.animateTo(0f, tween(200)); onDismiss() } } }
-    LaunchedEffect(Unit) { if (reduced) p.snapTo(1f) else p.animateTo(1f, tween(280)) }
+    val openSpec = vibe.tube.ui.theme.VibeMotion.spatial<Float>()
+    val closeSpec = vibe.tube.ui.theme.VibeMotion.fastSpatial<Float>()
+    fun close() { if (!closing) { closing = true; scope.launch { if (!reduced) p.animateTo(0f, closeSpec); onDismiss() } } }
+    LaunchedEffect(Unit) { if (reduced) p.snapTo(1f) else p.animateTo(1f, openSpec) }
     val position = remember(video) { object : PopupPositionProvider {
         override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset = IntOffset(video.left.toInt(), video.bottom.toInt())
     } }
@@ -82,7 +86,7 @@ fun ChaptersSheet(chapters: List<Chapter>, positionMs: Long, onSeek: (Long) -> U
             Column {
                 Column(Modifier.fillMaxWidth().draggable(rememberDraggableState { delta ->
                     scope.launch { p.snapTo((p.value - delta / available).coerceIn(0f, 1f)) }
-                }, Orientation.Vertical, onDragStopped = { speed -> if (p.value < .75f || speed > 1200) close() else p.animateTo(1f, tween(180)) })) {
+                }, Orientation.Vertical, onDragStopped = { speed -> if (p.value < .75f || speed > 1200) close() else p.animateTo(1f, closeSpec) })) {
                     Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp).size(32.dp, 4.dp).background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(2.dp)))
                     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.player_chapters), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
@@ -98,16 +102,35 @@ fun ChaptersSheet(chapters: List<Chapter>, positionMs: Long, onSeek: (Long) -> U
 @Composable
 internal fun ChapterContent(chapters: List<Chapter>, positionMs: Long, onSeek: (Long) -> Unit, modifier: Modifier) {
     val current = Chapters.currentIndex(chapters, positionMs)
+    val quality = vibe.tube.ui.components.ThumbnailPreference.quality
     val list = rememberLazyListState()
     LaunchedEffect(Unit) { if (current > 1) list.scrollToItem(current - 1) }
     LazyColumn(state = list, modifier = modifier.navigationBarsPadding(), contentPadding = PaddingValues(8.dp)) {
-        itemsIndexed(chapters, key = { _, chapter -> chapter.startMs }) { index, chapter ->
+        itemsIndexed(chapters, key = { _, chapter -> chapter.startMs }, contentType = { _, _ -> "chapter" }) { index, chapter ->
+            val frame = remember(chapter.thumbnails, quality) { chapterFrame(chapter.thumbnails, quality) }
             Row(Modifier.fillMaxWidth().background(if (index == current) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, RoundedCornerShape(16.dp))
-                .bouncyClickable(RoundedCornerShape(16.dp)) { onSeek(chapter.startMs) }.padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(formatTime(chapter.startMs), Modifier.width(56.dp), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
-                Text(chapter.title, Modifier.weight(1f), maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                .bouncyClickable(RoundedCornerShape(16.dp)) { onSeek(chapter.startMs) }.padding(horizontal = 12.dp, vertical = if (frame != null) 10.dp else 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (frame != null) {
+                    vibe.tube.ui.components.RemoteImage(
+                        url = frame,
+                        contentDescription = null,
+                        modifier = Modifier.width(112.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.medium)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    )
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(chapter.title, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
+                    Text(formatTime(chapter.startMs), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                }
             }
         }
     }
+}
+
+/** The chapter's frame at the size the thumbnail setting asks for: the largest, about 320 wide, or the smallest. */
+private fun chapterFrame(thumbs: List<vibe.tube.youtube.model.Thumb>, quality: vibe.tube.data.settings.ThumbnailQuality): String? = when (quality) {
+    vibe.tube.data.settings.ThumbnailQuality.Highest -> thumbs.best()
+    vibe.tube.data.settings.ThumbnailQuality.Medium -> thumbs.bestFor(320)
+    vibe.tube.data.settings.ThumbnailQuality.Low -> thumbs.minByOrNull { it.width }?.url
 }

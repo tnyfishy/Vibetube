@@ -5,6 +5,8 @@ import kotlinx.serialization.json.Json
 import vibe.tube.data.db.FeedCacheDao
 import vibe.tube.data.db.FeedCacheEntity
 import vibe.tube.youtube.model.FeedItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 data class CachedFeed(val items: List<FeedItem>, val fetchedAt: Long)
 
@@ -19,15 +21,23 @@ interface FeedCache {
 class RoomFeedCache(private val dao: FeedCacheDao, private val json: Json) : FeedCache {
     private val serializer = ListSerializer(FeedItem.serializer())
 
-    override suspend fun read(key: String): CachedFeed? {
-        val row = dao.get(key) ?: return null
-        val items = runCatching { json.decodeFromString(serializer, row.payload) }.getOrNull() ?: return null
-        return CachedFeed(items, row.fetchedAt)
+    override suspend fun read(key: String): CachedFeed? = withContext(Dispatchers.Default) {
+        // Filter in SQLite before materializing the payload in Android's CursorWindow.
+        val row = dao.get(key, MAX_PAYLOAD_BYTES) ?: run {
+            dao.deleteOversized(key, MAX_PAYLOAD_BYTES)
+            return@withContext null
+        }
+        val items = runCatching { json.decodeFromString(serializer, row.payload) }.getOrNull() ?: return@withContext null
+        CachedFeed(items, row.fetchedAt)
     }
 
-    override suspend fun write(key: String, scopeKey: String, feedType: String, items: List<FeedItem>, fetchedAt: Long) {
-        dao.put(FeedCacheEntity(key, scopeKey, feedType, json.encodeToString(serializer, items), fetchedAt))
+    override suspend fun write(key: String, scopeKey: String, feedType: String, items: List<FeedItem>, fetchedAt: Long) = withContext(Dispatchers.Default) {
+        val payload = json.encodeToString(serializer, items)
+        if (payload.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES) dao.deleteKey(key)
+        else dao.put(FeedCacheEntity(key, scopeKey, feedType, payload, fetchedAt))
     }
+
+    private companion object { const val MAX_PAYLOAD_BYTES = 512 * 1024 }
 
     override suspend fun clearAccount(accountId: String) = dao.deleteAccount(accountId)
 

@@ -27,6 +27,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,6 +42,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -67,7 +69,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
 import kotlin.math.roundToInt
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -151,11 +152,16 @@ fun VideoSurface(
     chapters: List<vibe.tube.player.Chapter> = emptyList(),
     onChapters: () -> Unit = {},
     onSelectQuality: (Int?) -> Unit = {},
+    onSpeedOptions: () -> Unit = {},
     captionCues: List<vibe.tube.player.CaptionCue> = emptyList(),
     captionsAvailable: Boolean = false,
     captionsOn: Boolean = false,
     onToggleCaptions: () -> Unit = {},
+    liveChatAvailable: Boolean = false,
+    liveChatOpen: Boolean = false,
+    onToggleLiveChat: () -> Unit = {},
     onUnlock: () -> Unit = {},
+    channelHandle: String? = null,
     poster: @Composable () -> Unit = {},
 ) {
     var castOpen by remember { mutableStateOf(false) }
@@ -237,6 +243,9 @@ fun VideoSurface(
         val sharedVideo = LocalPlayerVideo.current
         if (sharedVideo != null) sharedVideo(player, Modifier.fillMaxSize(), state.fullscreen && state.ambientFullscreen) else PlayerVideoView(player, Modifier.fillMaxSize(), state.fullscreen && state.ambientFullscreen)
         poster()
+        val listening = state.current?.takeIf { LocalListenOnly.current && !state.isLive || state.audioOnly }
+        // The mini player is too small for the label: its own buttons sit where the label would.
+        if (listening != null) ListenOnlyPoster(listening, Modifier.fillMaxSize(), label = (state.expanded || state.fullscreen) && !controlsVisible)
         if (fullscreenZones && !state.screenLocked) FullscreenGestureZones(brightnessVolume = sideGestures, centerDrag = if (swipeToggle) dragModifier else null)
         val flashBias by androidx.compose.animation.core.animateFloatAsState(
             targetValue = if (flashSide < 0) -0.5f else 0.5f,
@@ -340,6 +349,36 @@ fun VideoSurface(
                 animationSpec = tween(if (shown) 150 else 200),
                 label = "controlsAlpha",
             )
+            // Persistent hairline progress indicator at the bottom edge when controls fade out.
+            if (showControls && !state.isLive && state.phase != PlayerPhase.Error && state.durationMs > 0L) {
+                val hairlineColor = MaterialTheme.colorScheme.primary.let { pr ->
+                    val grey = pr.red == pr.green && pr.green == pr.blue
+                    if (grey || MaterialTheme.colorScheme.surface.luminance() > 0.5f) vibe.tube.ui.components.WordmarkRed else pr
+                }
+                val durationF = state.durationMs.coerceAtLeast(1L).toFloat()
+                val playedF = (state.positionMs / durationF).coerceIn(0f, 1f)
+                val bufferedF = (state.bufferedMs / durationF).coerceIn(playedF, 1f)
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                        .graphicsLayer { alpha = (1f - controlsAlpha.value * 1.4f).coerceIn(0f, 1f) }
+                        .drawBehind {
+                            drawRect(Color.White.copy(alpha = 0.18f))
+                            if (bufferedF > playedF) {
+                                drawRect(
+                                    Color.White.copy(alpha = 0.34f),
+                                    size = androidx.compose.ui.geometry.Size(size.width * bufferedF, size.height),
+                                )
+                            }
+                            drawRect(
+                                hairlineColor,
+                                size = androidx.compose.ui.geometry.Size(size.width * playedF, size.height),
+                            )
+                        },
+                )
+            }
             Box(
                 Modifier
                     .fillMaxSize()
@@ -355,15 +394,21 @@ fun VideoSurface(
                 Controls(
                     state, onCollapse, onToggleFullscreen, onOptions, onPip, onTogglePlay, onNext, onPrevious, onSeek,
                     onInteract = { interactions += 1f },
+                    controlsVisible = shown,
                     chapters = chapters,
                     onChapters = onChapters,
                     onSelectQuality = onSelectQuality,
+                    onSpeedOptions = onSpeedOptions,
                     captionsAvailable = captionsAvailable,
                     captionsOn = captionsOn,
                     onToggleCaptions = onToggleCaptions,
+                    liveChatAvailable = liveChatAvailable,
+                    liveChatOpen = liveChatOpen,
+                    onToggleLiveChat = onToggleLiveChat,
                     onCast = { castOpen = true },
                     onLock = onUnlock,
                     skipFlash = flashVisible,
+                    channelHandle = channelHandle,
                     player = player,
                 )
             }
@@ -393,7 +438,81 @@ private val ControlsEdge = 20.dp
 
 val LocalSeekSeconds = androidx.compose.runtime.compositionLocalOf { 10 }
 
+/** AI subtitles are on: subtitles in another language are translated into the viewer's as the video plays. */
+val LocalCaptionAi = androidx.compose.runtime.compositionLocalOf { true }
+
+/** Bilingual AI subtitles are on: shows both translated and original lines together. */
+val LocalCaptionBilingual = androidx.compose.runtime.compositionLocalOf { false }
+
+/** Audio only is on: the player shows the thumbnail over a video that is not loaded. */
+val LocalListenOnly = androidx.compose.runtime.compositionLocalOf { false }
+
+/** What the player shows while only the sound plays: the video's thumbnail, with a small sign that it is audio only. */
+@Composable
+internal fun ListenOnlyPoster(video: vibe.tube.youtube.model.VideoItem, modifier: Modifier = Modifier, label: Boolean = true) {
+    Box(modifier.background(androidx.compose.ui.graphics.Color.Black)) {
+        vibe.tube.ui.components.RemoteImage(
+            urls = vibe.tube.ui.components.thumbnailCandidates(video),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize(),
+        )
+        val labelAlpha by androidx.compose.animation.core.animateFloatAsState(if (label) 1f else 0f, MaterialTheme.motionScheme.fastEffectsSpec(), label = "listenLabel")
+        if (labelAlpha > 0f) androidx.compose.material3.Surface(
+            shape = androidx.compose.foundation.shape.CircleShape,
+            color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.6f),
+            contentColor = androidx.compose.ui.graphics.Color.White,
+            modifier = Modifier.align(Alignment.TopStart).padding(12.dp).graphicsLayer { alpha = labelAlpha },
+        ) {
+            androidx.compose.foundation.layout.Row(
+                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                vibe.tube.ui.components.VIconImage(vibe.tube.ui.VIcon.Headphones, null, Modifier.size(16.dp))
+                Text(stringResource(R.string.action_listen_only), style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
 private const val SEEK_CHAIN_MS = 900L
+
+private fun speedLabel(v: Float): String = String.format(java.util.Locale.US, "%.2f", v).trimEnd('0').trimEnd('.') + "x"
+
+/**
+ * The speed playing now, always in sight at the top of the player; a tap opens the full speed page of the player
+ * options. Off 1x the pill fills with the primary colour so a changed speed is never missed.
+ */
+@Composable
+private fun SpeedButton(speed: Float, onClick: () -> Unit) {
+    val changed = kotlin.math.abs(speed - 1f) > 0.005f
+    val container by androidx.compose.animation.animateColorAsState(
+        if (changed) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f),
+        MaterialTheme.motionScheme.fastEffectsSpec(), label = "speedContainer",
+    )
+    val content by androidx.compose.animation.animateColorAsState(
+        if (changed) MaterialTheme.colorScheme.onPrimary else MediaOverlayColors.onScrim,
+        MaterialTheme.motionScheme.fastEffectsSpec(), label = "speedContent",
+    )
+    Box(Modifier.height(Sizing.minTouchTarget).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+        androidx.compose.material3.Surface(
+            onClick = onClick,
+            shape = androidx.compose.foundation.shape.CircleShape,
+            color = container,
+            contentColor = content,
+            modifier = Modifier.height(28.dp),
+        ) {
+            androidx.compose.animation.AnimatedContent(
+                speedLabel(speed),
+                Modifier.padding(horizontal = 8.dp).wrapContentHeight(Alignment.CenterVertically),
+                transitionSpec = { (fadeIn(tween(150)) togetherWith fadeOut(tween(90))) },
+                label = "speedLabel",
+            ) { label ->
+                Text(label, style = MaterialTheme.typography.labelLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, fontFeatureSettings = "tnum"), maxLines = 1)
+            }
+        }
+    }
+}
 
 @Composable
 private fun Controls(
@@ -407,15 +526,21 @@ private fun Controls(
     onPrevious: () -> Unit,
     onSeek: (Long) -> Unit,
     onInteract: () -> Unit,
+    controlsVisible: Boolean = true,
     chapters: List<vibe.tube.player.Chapter> = emptyList(),
     onChapters: () -> Unit = {},
     onSelectQuality: (Int?) -> Unit = {},
+    onSpeedOptions: () -> Unit = {},
     onCast: () -> Unit = {},
     captionsAvailable: Boolean = false,
     captionsOn: Boolean = false,
     onToggleCaptions: () -> Unit = {},
+    liveChatAvailable: Boolean = false,
+    liveChatOpen: Boolean = false,
+    onToggleLiveChat: () -> Unit = {},
     onLock: () -> Unit = {},
     skipFlash: Boolean = false,
+    channelHandle: String? = null,
     player: androidx.media3.common.Player,
 ) {
     val controlDensity = androidx.compose.ui.platform.LocalDensity.current
@@ -424,11 +549,15 @@ private fun Controls(
     val balancedInset = with(controlDensity) { maxOf(safeInsets.getLeft(controlDensity, controlDirection), safeInsets.getRight(controlDensity, controlDirection)).toDp() }
     var dragging by remember { mutableStateOf(false) }
     var dragValue by remember { mutableFloatStateOf(0f) }
+    var fineScrubbing by remember { mutableStateOf(false) }
     val duration = state.durationMs.coerceAtLeast(1)
     val fraction = if (dragging) dragValue else (state.positionMs.toFloat() / duration).coerceIn(0f, 1f)
+    val bufferedFraction = (state.bufferedMs.toFloat() / duration).coerceIn(fraction, 1f)
     val latestDuration by androidx.compose.runtime.rememberUpdatedState(duration)
     val latestSeek by androidx.compose.runtime.rememberUpdatedState(onSeek)
     val latestInteract by androidx.compose.runtime.rememberUpdatedState(onInteract)
+    val latestChapters by androidx.compose.runtime.rememberUpdatedState(chapters)
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
     val busy = state.phase.isBusy
     val playAlpha by androidx.compose.animation.core.animateFloatAsState(if (busy) 0f else 1f, tween(160), label = "playAlpha")
     val sideAlpha by androidx.compose.animation.core.animateFloatAsState(
@@ -436,14 +565,54 @@ private fun Controls(
         animationSpec = if (skipFlash) tween(90) else tween(420, delayMillis = 140),
         label = "sideAlpha",
     )
-    Box(Modifier.fillMaxSize().background(MediaOverlayColors.controlsScrim)) {
+    val scrimBrush = remember {
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            0.0f to Color.Black.copy(alpha = 0.64f),
+            0.28f to Color.Black.copy(alpha = 0.22f),
+            0.62f to Color.Black.copy(alpha = 0.24f),
+            1.0f to Color.Black.copy(alpha = 0.80f),
+        )
+    }
+    Box(Modifier.fillMaxSize().background(scrimBrush)) {
         Row(
-            Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(horizontal = Spacing.xs),
-            verticalAlignment = Alignment.CenterVertically,
+            Modifier.fillMaxWidth().align(Alignment.TopCenter)
+                .then(if (state.fullscreen) Modifier.padding(horizontal = balancedInset).windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top)) else Modifier)
+                .padding(horizontal = Spacing.xs, vertical = if (state.fullscreen) Spacing.xs else 0.dp),
+            verticalAlignment = if (state.fullscreen) Alignment.Top else Alignment.CenterVertically,
         ) {
             TooltipIconButton(VIcon.KeyboardArrowDown, stringResource(R.string.action_minimize), onCollapse, tint = MediaOverlayColors.onScrim)
-            Spacer(Modifier.weight(1f))
+            if (state.fullscreen) {
+                Column(Modifier.weight(1f).padding(horizontal = Spacing.xs)) {
+                    Text(
+                        state.current?.title.orEmpty(),
+                        modifier = Modifier.height(Sizing.minTouchTarget).wrapContentHeight(Alignment.CenterVertically),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MediaOverlayColors.onScrim,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val channel = channelHandle?.trim()?.takeIf { it.isNotEmpty() }
+                        ?.let { "@${it.removePrefix("@")}" }
+                        ?: state.current?.channelName
+                    if (!channel.isNullOrBlank()) Text(
+                        channel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MediaOverlayColors.onScrim.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else Spacer(Modifier.weight(1f))
             if (state.fullscreen) TooltipIconButton(VIcon.Lock, stringResource(R.string.player_lock), { onInteract(); onLock() }, tint = MediaOverlayColors.onScrim, animateIcon = true)
+            if (state.fullscreen && liveChatAvailable) {
+                TooltipIconButton(
+                    VIcon.Comment,
+                    stringResource(R.string.live_chat_title),
+                    { onInteract(); onToggleLiveChat() },
+                    tint = if (liveChatOpen) MaterialTheme.colorScheme.primary else MediaOverlayColors.onScrim,
+                )
+            }
+            if (!state.isLive) SpeedButton(state.speed) { onInteract(); onSpeedOptions() }
             TooltipIconButton(VIcon.Cast, "Cast", { onInteract(); onCast() }, tint = MediaOverlayColors.onScrim)
             if (captionsAvailable) {
                 vibe.tube.ui.components.StateIconButton(vibe.tube.ui.components.StateIcons.Subtitles, captionsOn,
@@ -463,17 +632,10 @@ private fun Controls(
             Box(Modifier.graphicsLayer { alpha = sideAlpha }) {
                 TooltipIconButton(VIcon.SkipPrevious, stringResource(R.string.action_previous), { if (sideAlpha > 0.5f) { onInteract(); onPrevious() } }, tint = MediaOverlayColors.onScrim)
             }
-            var playPressed by remember { mutableStateOf(false) }
-            val playScale by androidx.compose.animation.core.animateFloatAsState(
-                if (playPressed) 0.86f else 1f,
-                androidx.compose.animation.core.spring(dampingRatio = 0.6f, stiffness = 600f),
-                label = "playScale",
-            )
-            val playCorner by androidx.compose.animation.core.animateDpAsState(
-                if (playPressed) 20.dp else 32.dp,
-                androidx.compose.animation.core.spring(dampingRatio = 0.7f, stiffness = 600f),
-                label = "playCorner",
-            )
+            val playPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+            val playProgress by vibe.tube.ui.components.rememberPressProgress(playPress, enabled = !busy)
+            val playScale = 1f - 0.14f * playProgress
+            val playCorner = 32.dp - 12.dp * playProgress
             val playLabel = stringResource(if (state.isPlaying) R.string.action_pause else R.string.action_play)
             val latestToggle by androidx.compose.runtime.rememberUpdatedState(onTogglePlay)
             val latestInteractPlay by androidx.compose.runtime.rememberUpdatedState(onInteract)
@@ -484,22 +646,13 @@ private fun Controls(
                     .graphicsLayer { scaleX = playScale; scaleY = playScale; alpha = playAlpha * sideAlpha }
                     .clip(androidx.compose.foundation.shape.RoundedCornerShape(playCorner))
                     .background(MaterialTheme.colorScheme.primaryContainer)
-                    .pointerInput(busy) {
-                        if (!busy) {
-                            detectTapGestures(
-                                onPress = {
-                                    playPressed = true
-                                    val downAt = System.currentTimeMillis()
-                                    try { tryAwaitRelease() } finally {
-                                        val held = System.currentTimeMillis() - downAt
-                                        if (held < 90L) kotlinx.coroutines.delay(90L - held)
-                                        playPressed = false
-                                    }
-                                },
-                                onTap = { latestInteractPlay(); latestToggle() },
-                            )
-                        }
-                    }
+                    .clickable(
+                        interactionSource = playPress,
+                        indication = null,
+                        enabled = !busy,
+                        role = androidx.compose.ui.semantics.Role.Button,
+                        onClickLabel = playLabel,
+                    ) { latestInteractPlay(); latestToggle() }
                     .semantics {
                         role = androidx.compose.ui.semantics.Role.Button
                         contentDescription = playLabel
@@ -519,15 +672,18 @@ private fun Controls(
         }
         
 
+        val horizontalEdge = if (state.fullscreen) ControlsEdge else 12.dp
         Column(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .then(if (state.fullscreen) Modifier.padding(horizontal = balancedInset).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)) else Modifier)
-                .padding(start = ControlsEdge, end = ControlsEdge, bottom = if (state.fullscreen) 8.dp else 0.dp),
+                .padding(start = horizontalEdge, end = horizontalEdge, bottom = if (state.fullscreen) 6.dp else 0.dp),
         ) {
-            
-            Row(Modifier.fillMaxWidth().padding(start = vibe.tube.ui.components.WavyInset), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = if (state.fullscreen) vibe.tube.ui.components.WavyInset else 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 if (state.isLive) {
                     Text(stringResource(R.string.badge_live), color = MediaOverlayColors.onScrim, style = MaterialTheme.typography.labelLarge)
@@ -536,7 +692,7 @@ private fun Controls(
                     Text(
                         "${formatTime(shownMs)} / ${formatTime(state.durationMs)}",
                         color = MediaOverlayColors.onScrim,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     )
                     val chapterIndex = vibe.tube.player.Chapters.currentIndex(chapters, shownMs)
                     if (chapterIndex >= 0) {
@@ -552,7 +708,7 @@ private fun Controls(
                                 .clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
                                 .background(Color.White.copy(alpha = 0.18f))
                                 .clickable(role = androidx.compose.ui.semantics.Role.Button) { onInteract(); onChapters() }
-                                .padding(horizontal = Spacing.xs, vertical = Spacing.xs),
+                                .padding(horizontal = Spacing.sm, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -574,9 +730,25 @@ private fun Controls(
                 LaunchedEffect(qualityOpen) {
                     while (qualityOpen) { onInteract(); kotlinx.coroutines.delay(1000) }
                 }
+                // Audio only fetches no video, so there is no resolution to pick: the button fades and folds away.
+                val listening = (LocalListenOnly.current && !state.isLive) || state.audioOnly
+                LaunchedEffect(listening) { if (listening) qualityOpen = false }
+                // The pill keeps what it showed while it leaves (switching the source clears the resolution), and the
+                // springs never overshoot, so it fades and folds away in one smooth movement.
+                var shownQuality by remember { mutableStateOf(state.selectedHeight to state.activeHeight) }
+                if (!listening) shownQuality = state.selectedHeight to state.activeHeight
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !listening,
+                    enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220, delayMillis = 80)) +
+                        androidx.compose.animation.scaleIn(androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 500f), initialScale = 0.85f) +
+                        androidx.compose.animation.expandHorizontally(androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 500f), expandFrom = Alignment.End),
+                    exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(160)) +
+                        androidx.compose.animation.scaleOut(androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 500f), targetScale = 0.85f) +
+                        androidx.compose.animation.shrinkHorizontally(androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 380f), shrinkTowards = Alignment.End),
+                ) {
                 Box {
-                    QualityPill(state.selectedHeight, state.activeHeight) { onInteract(); qualityOpen = true }
-                    androidx.compose.material3.DropdownMenu(expanded = qualityOpen, onDismissRequest = { qualityOpen = false }) {
+                    QualityPill(shownQuality.first, shownQuality.second) { onInteract(); qualityOpen = true }
+                    androidx.compose.material3.DropdownMenu(expanded = qualityOpen, onDismissRequest = { qualityOpen = false }, shape = vibe.tube.ui.theme.VibeShape.menu) {
                         @Composable
                         fun QualityItem(label: String, chosen: Boolean, onClick: () -> Unit) = androidx.compose.material3.DropdownMenuItem(
                             text = { Text(label, fontWeight = if (chosen) androidx.compose.ui.text.font.FontWeight.Bold else null) },
@@ -591,39 +763,99 @@ private fun Controls(
                         state.qualities.forEach { height -> QualityItem(qualityLabel(height), state.selectedHeight == height) { onSelectQuality(height) } }
                     }
                 }
+                }
                 vibe.tube.ui.components.StateIconButton(vibe.tube.ui.components.StateIcons.Fullscreen, state.fullscreen,
                     { onInteract(); onToggleFullscreen() }, tint = MediaOverlayColors.onScrim)
             }
             }
             if (!state.isLive) {
                 val label = stringResource(R.string.player_seek_bar)
-                val insetPx = with(androidx.compose.ui.platform.LocalDensity.current) { vibe.tube.ui.components.WavyInset.toPx() }
+                val motion = MaterialTheme.motionScheme
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val insetPx = with(density) { vibe.tube.ui.components.WavyInset.toPx() }
+                val fineThresholdPx = with(density) { 42.dp.toPx() }
+                val isListening = (LocalListenOnly.current && !state.isLive) || state.audioOnly
+                val reducedMotion = vibe.tube.ui.theme.LocalReducedMotion.current
+                val waveAllowed = vibe.tube.ui.components.LocalWaveTravel.current && !reducedMotion
+                val waveActive = waveAllowed && controlsVisible && state.isPlaying && !dragging
+                val dragProgress by androidx.compose.animation.core.animateFloatAsState(
+                    targetValue = if (dragging) 1f else 0f,
+                    animationSpec = motion.fastSpatialSpec(),
+                    label = "scrubMorph",
+                )
+                val waveAmp by androidx.compose.animation.core.animateFloatAsState(
+                    targetValue = if (waveActive) (if (isListening) 2.2f else 1.4f) else 0f,
+                    animationSpec = motion.fastEffectsSpec(),
+                    label = "scrubWaveAmp",
+                )
+                val wavePhase = if (waveActive) {
+                    val infinite = androidx.compose.animation.core.rememberInfiniteTransition(label = "scrubWave")
+                    infinite.animateFloat(
+                        initialValue = 0f,
+                        targetValue = (2.0 * kotlin.math.PI).toFloat(),
+                        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                            animation = tween(1_150, easing = androidx.compose.animation.core.LinearEasing),
+                        ),
+                        label = "scrubWavePhase",
+                    )
+                } else null
+                val progressColor = MaterialTheme.colorScheme.primary.let { pr ->
+                    val grey = pr.red == pr.green && pr.green == pr.blue
+                    if (grey || MaterialTheme.colorScheme.surface.luminance() > 0.5f) vibe.tube.ui.components.WordmarkRed else pr
+                }
+                val trackColor = MediaOverlayColors.onScrim.copy(alpha = 0.26f)
+                val bufferColor = MediaOverlayColors.onScrim.copy(alpha = 0.50f)
+                val scrubberHeight = if (state.fullscreen) 40.dp else 34.dp
+                val centerBias = if (state.fullscreen) 0.50f else 0.62f
+                val activeChapterIndex = remember(chapters, fraction, duration) {
+                    vibe.tube.player.Chapters.currentIndex(chapters, (fraction * duration).toLong())
+                }
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .padding(bottom = if (state.fullscreen) Spacing.md else 4.dp)
-                        .height(20.dp)
+                        .padding(bottom = if (state.fullscreen) Spacing.xs else 0.dp)
+                        .height(scrubberHeight)
                         .semantics { contentDescription = label }
-                        .pointerInput(Unit) {
+                        .pointerInput(player, insetPx, fineThresholdPx) {
                             awaitEachGesture {
                                 val down = awaitFirstDown()
-                                fun at(x: Float) = ((x - insetPx) / (size.width - 2 * insetPx)).coerceIn(0f, 1f)
+                                val usableW = (size.width - 2f * insetPx).coerceAtLeast(1f)
+                                fun at(x: Float) = ((x - insetPx) / usableW).coerceIn(0f, 1f)
                                 val mediaId = player.currentMediaItem?.mediaId
+                                val canLivePreviewSeek = player.isCurrentMediaItemSeekable &&
+                                    player.currentMediaItem?.localConfiguration?.uri?.scheme != "sabr"
                                 val resume = player.playWhenReady
                                 player.pause()
                                 dragging = true
+                                fineScrubbing = false
                                 dragValue = at(down.position.x)
+                                var scrubAnchorX = down.position.x
+                                var scrubAnchorVal = dragValue
+                                var lastChapter = vibe.tube.player.Chapters.currentIndex(latestChapters, (dragValue * latestDuration).toLong())
                                 var lastPreview = 0L
                                 try {
-                                    player.seekTo((dragValue * latestDuration).toLong())
+                                    if (canLivePreviewSeek) player.seekTo((dragValue * latestDuration).toLong())
                                     latestInteract()
                                     while (true) {
                                         val event = awaitPointerEvent()
                                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                         if (!change.pressed) { change.consume(); break }
-                                        dragValue = at(change.position.x)
+                                        val lifted = (down.position.y - change.position.y) > fineThresholdPx
+                                        if (lifted != fineScrubbing) {
+                                            fineScrubbing = lifted
+                                            scrubAnchorX = change.position.x
+                                            scrubAnchorVal = dragValue
+                                            haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        }
+                                        val gain = if (fineScrubbing) 0.25f else 1f
+                                        dragValue = (scrubAnchorVal + ((change.position.x - scrubAnchorX) / usableW) * gain).coerceIn(0f, 1f)
+                                        val nextChapter = vibe.tube.player.Chapters.currentIndex(latestChapters, (dragValue * latestDuration).toLong())
+                                        if (latestChapters.size > 1 && nextChapter != lastChapter && nextChapter >= 0) {
+                                            lastChapter = nextChapter
+                                            haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        }
                                         val now = android.os.SystemClock.elapsedRealtime()
-                                        if (now - lastPreview >= 100L && player.currentMediaItem?.mediaId == mediaId) {
+                                        if (canLivePreviewSeek && now - lastPreview >= 90L && player.currentMediaItem?.mediaId == mediaId) {
                                             player.seekTo((dragValue * latestDuration).toLong())
                                             lastPreview = now
                                         }
@@ -636,39 +868,159 @@ private fun Controls(
                                         player.playWhenReady = resume
                                     }
                                     dragging = false
+                                    fineScrubbing = false
                                 }
                             }
                         },
                 ) {
-                    val hasGaps = chapters.size > 1
-                    Box(Modifier.fillMaxSize().then(if (hasGaps) Modifier.graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen } else Modifier)) {
-                        val progressColor = MaterialTheme.colorScheme.primary.let { pr ->
-                            val grey = pr.red == pr.green && pr.green == pr.blue
-                            if (grey || MaterialTheme.colorScheme.surface.luminance() > 0.5f) vibe.tube.ui.components.WordmarkRed else pr
+                    if (dragging) {
+                        val dragMs = (dragValue * duration).toLong()
+                        val dragChapter = chapters.getOrNull(vibe.tube.player.Chapters.currentIndex(chapters, dragMs))?.title
+                        val gapPx = with(density) { 10.dp.roundToPx() }
+                        Box(Modifier.matchParentSize().layout { measurable, constraints ->
+                            val p = measurable.measure(androidx.compose.ui.unit.Constraints())
+                            layout(constraints.maxWidth, constraints.maxHeight) {
+                                val thumb = insetPx + (constraints.maxWidth - 2 * insetPx) * fraction
+                                val x = (thumb - p.width / 2f).toInt().coerceIn(0, (constraints.maxWidth - p.width).coerceAtLeast(0))
+                                p.place(x, -p.height - gapPx)
+                            }
+                        }) {
+                            SeekPreview(
+                                storyboard = state.storyboard,
+                                positionMs = dragMs,
+                                durationMs = state.durationMs,
+                                chapterTitle = dragChapter,
+                                fineScrubbing = fineScrubbing,
+                            )
                         }
-                        val trackColor = MediaOverlayColors.onScrim.copy(alpha = 0.3f)
+                    }
+                    val hasGaps = chapters.size > 1
+                    val wavePath = remember { androidx.compose.ui.graphics.Path() }
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .then(if (hasGaps) Modifier.graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen } else Modifier),
+                    ) {
                         androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
                             val left = insetPx
                             val right = size.width - insetPx
-                            val x = left + (right - left) * fraction.coerceIn(0f, 1f)
-                            val center = size.height / 2f
-                            drawLine(trackColor, androidx.compose.ui.geometry.Offset(left, center), androidx.compose.ui.geometry.Offset(right, center), 3.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                            drawLine(progressColor, androidx.compose.ui.geometry.Offset(left, center), androidx.compose.ui.geometry.Offset(x, center), 3.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                            drawRoundRect(progressColor, topLeft = androidx.compose.ui.geometry.Offset(x - 2.dp.toPx(), center - 10.dp.toPx()), size = androidx.compose.ui.geometry.Size(4.dp.toPx(), 20.dp.toPx()), cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()))
+                            val usable = (right - left).coerceAtLeast(1f)
+                            val x = left + usable * fraction.coerceIn(0f, 1f)
+                            val bufX = left + usable * bufferedFraction.coerceIn(fraction, 1f)
+                            val center = size.height * centerBias
+                            val dragP = dragProgress.coerceIn(0f, 1.15f)
+                            val strokeW = (3.5.dp + 3.5.dp * dragP).toPx()
+                            val handleGap = (3.5.dp + 1.5.dp * dragP).toPx()
+                            val handleW = (3.5.dp + 0.5.dp * dragP).toPx()
+                            val handleH = (16.dp + 6.dp * dragP).toPx()
+                            val trackClearance = handleGap + handleW / 2f + strokeW / 2f
+
+                            // 1) Inactive background track (after handle gap)
+                            val inactiveStart = (x + trackClearance).coerceAtMost(right)
+                            if (right > inactiveStart) {
+                                drawLine(
+                                    trackColor,
+                                    androidx.compose.ui.geometry.Offset(inactiveStart, center),
+                                    androidx.compose.ui.geometry.Offset(right, center),
+                                    strokeW,
+                                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                )
+                            }
+                            // 2) Buffered segment (between handle gap and buffered edge)
+                            if (bufX > inactiveStart) {
+                                drawLine(
+                                    bufferColor,
+                                    androidx.compose.ui.geometry.Offset(inactiveStart, center),
+                                    androidx.compose.ui.geometry.Offset(bufX, center),
+                                    strokeW,
+                                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                )
+                            }
+                            // 3) Active played track (smooth M3E wavy when playing, crisp straight bar when paused/scrubbing)
+                            val activeEnd = (x - trackClearance).coerceAtLeast(left)
+                            if (activeEnd > left) {
+                                val ampPx = waveAmp.dp.toPx()
+                                if (ampPx > 0.15f && activeEnd - left > 12.dp.toPx()) {
+                                    val phase = wavePhase?.value ?: 0f
+                                    val wavelength = 22.dp.toPx()
+                                    val step = 3.dp.toPx()
+                                    wavePath.rewind()
+                                    var px = left
+                                    var first = true
+                                    while (px <= activeEnd) {
+                                        val edgeFade = ((px - left) / 10.dp.toPx()).coerceIn(0f, 1f) *
+                                            ((activeEnd - px) / 10.dp.toPx()).coerceIn(0f, 1f)
+                                        val py = center + kotlin.math.sin(((px - left) / wavelength) * 2.0 * kotlin.math.PI - phase).toFloat() * ampPx * edgeFade
+                                        if (first) { wavePath.moveTo(px, py); first = false } else wavePath.lineTo(px, py)
+                                        px += step
+                                    }
+                                    wavePath.lineTo(activeEnd, center)
+                                    drawPath(
+                                        wavePath,
+                                        color = progressColor,
+                                        style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                            width = strokeW,
+                                            cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                            join = androidx.compose.ui.graphics.StrokeJoin.Round,
+                                        ),
+                                    )
+                                } else {
+                                    drawLine(
+                                        progressColor,
+                                        androidx.compose.ui.geometry.Offset(left, center),
+                                        androidx.compose.ui.geometry.Offset(activeEnd, center),
+                                        strokeW,
+                                        cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                    )
+                                }
+                            }
+                            // 4) Active chapter emphasis while scrubbing
+                            if (dragging && chapters.size > 1 && activeChapterIndex >= 0) {
+                                val chapStart = left + usable * (chapters[activeChapterIndex].startMs.toFloat() / duration).coerceIn(0f, 1f)
+                                val chapEndMs = chapters.getOrNull(activeChapterIndex + 1)?.startMs ?: duration
+                                val chapEnd = left + usable * (chapEndMs.toFloat() / duration).coerceIn(0f, 1f)
+                                val segRight = activeEnd.coerceAtMost(chapEnd)
+                                if (segRight > chapStart) {
+                                    drawLine(
+                                        progressColor,
+                                        androidx.compose.ui.geometry.Offset(chapStart, center),
+                                        androidx.compose.ui.geometry.Offset(segRight, center),
+                                        strokeW + 2.dp.toPx(),
+                                        cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                    )
+                                }
+                            }
+                            // 5) M3 Expressive separated vertical handle
+                            val handleRadius = androidx.compose.ui.geometry.CornerRadius(handleW / 2f)
+                            drawRoundRect(
+                                color = if (dragging) Color.White else progressColor,
+                                topLeft = androidx.compose.ui.geometry.Offset(x - handleW / 2f, center - handleH / 2f),
+                                size = androidx.compose.ui.geometry.Size(handleW, handleH),
+                                cornerRadius = handleRadius,
+                            )
+                            if (dragging) {
+                                drawRoundRect(
+                                    color = progressColor,
+                                    topLeft = androidx.compose.ui.geometry.Offset(x - handleW / 2f, center - handleH / 2f),
+                                    size = androidx.compose.ui.geometry.Size(handleW, handleH),
+                                    cornerRadius = handleRadius,
+                                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.2.dp.toPx()),
+                                )
+                            }
                         }
                         if (chapters.size > 1) {
                             androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-                                val usable = size.width - 2 * insetPx
+                                val usable = (size.width - 2 * insetPx).coerceAtLeast(1f)
                                 val gap = 3.dp.toPx()
                                 val thumbX = insetPx + usable * fraction
+                                val center = size.height * centerBias
                                 chapters.drop(1).forEach { chapter ->
-                                    val x = insetPx + usable * (chapter.startMs.toFloat() / duration).coerceIn(0f, 1f)
-                                    
-                                    if (x <= insetPx + gap || x >= size.width - insetPx - gap) return@forEach
-                                    if (kotlin.math.abs(x - thumbX) < 5.dp.toPx()) return@forEach
+                                    val cx = insetPx + usable * (chapter.startMs.toFloat() / duration).coerceIn(0f, 1f)
+                                    if (cx <= insetPx + gap || cx >= size.width - insetPx - gap) return@forEach
+                                    if (kotlin.math.abs(cx - thumbX) < 8.dp.toPx()) return@forEach
                                     drawRect(
-                                        color = androidx.compose.ui.graphics.Color.Black,
-                                        topLeft = androidx.compose.ui.geometry.Offset(x - gap / 2f, size.height / 2f - 8.dp.toPx()),
+                                        color = Color.Black,
+                                        topLeft = androidx.compose.ui.geometry.Offset(cx - gap / 2f, center - 8.dp.toPx()),
                                         size = androidx.compose.ui.geometry.Size(gap, 16.dp.toPx()),
                                         blendMode = androidx.compose.ui.graphics.BlendMode.Clear,
                                     )
@@ -678,6 +1030,7 @@ private fun Controls(
                     }
                 }
             }
+
         }
     }
 }
@@ -750,14 +1103,21 @@ private fun QualityPill(selected: Int?, active: Int?, onClick: () -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         val ink = if (pinned) androidx.compose.ui.graphics.Color.Black else MediaOverlayColors.onScrim
+        // "AUTO" and the resolution are capitals and digits in two sizes, each centred in the row by its line box. The
+        // smaller word's capitals then sit a little low (measured on device: about 0.22 sp per sp of size difference),
+        // so it is lifted by that much to share the resolution's middle.
+        val small = MaterialTheme.typography.labelSmall
+        val large = MaterialTheme.typography.labelLarge
+        val autoShift = with(androidx.compose.ui.platform.LocalDensity.current) { -androidx.compose.ui.unit.TextUnit((large.fontSize.value - small.fontSize.value) * 0.22f, androidx.compose.ui.unit.TextUnitType.Sp).toDp() }
         if (!pinned) Text(
             stringResource(R.string.quality_auto_short),
-            style = MaterialTheme.typography.labelSmall,
+            style = small,
             color = ink.copy(alpha = 0.75f),
+            modifier = Modifier.offset { androidx.compose.ui.unit.IntOffset(0, autoShift.roundToPx()) },
         )
         Text(
             shown?.let(::qualityLabel) ?: stringResource(R.string.quality_auto),
-            style = MaterialTheme.typography.labelLarge,
+            style = large,
             fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
             color = ink,
         )

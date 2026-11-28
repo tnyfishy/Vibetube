@@ -1,6 +1,6 @@
 package vibe.tube.player.sabr.integration
 
-import android.net.Uri
+import androidx.core.net.toUri
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -32,6 +32,7 @@ object SabrMediaSourceFactory {
     private const val TAG = "SabrMediaSrcFactory"
     private const val DEFAULT_CLIENT_VERSION = "2.20260710.06.00"
     private const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+    private const val AUDIO_LOADING_CHECK_INTERVAL_BYTES = 256 * 1024
 
     fun create(
         info: SabrStreamInfo,
@@ -42,20 +43,22 @@ object SabrMediaSourceFactory {
         mediaMetadata: MediaMetadata = MediaMetadata.EMPTY,
         poTokens: PoTokenMinter? = null,
         reloader: SabrReloader? = null,
+        http: okhttp3.OkHttpClient? = null,
     ): SabrMediaSourceResult {
         val sessionState = SabrSessionState().apply {
             this.streamingUrl = info.streamingUrl
             this.videoId = videoId
             this.selectedAudioItag = info.audioItag
             this.selectedAudioLmt = info.audioLmt
-            this.selectedVideoItag = info.videoItag
-            this.selectedVideoLmt = info.videoLmt
+            this.selectedVideoItag = if (info.audioOnly) 0 else info.videoItag
+            this.selectedVideoLmt = if (info.audioOnly) 0L else info.videoLmt
             this.audioTrackId = info.audioTrackId
             this.selectedAudioXtags = info.audioXtags
-            this.selectedVideoXtags = info.videoXtags
+            this.selectedVideoXtags = if (info.audioOnly) "" else info.videoXtags
             // stickyResolution is the explicit pick (0 in auto); selectedVideoHeight floors it so auto still asks for full quality.
-            this.stickyResolution = info.targetHeight
-            this.selectedVideoHeight = info.videoHeight
+            this.stickyResolution = if (info.audioOnly) 0 else info.targetHeight
+            this.selectedVideoHeight = if (info.audioOnly) 0 else info.videoHeight
+            this.enabledTrackTypes = if (info.audioOnly) 1 else -1
             this.playheadPositionMs = startPositionMs
             this.poToken = info.poToken
             this.visitorId = info.visitorId
@@ -71,31 +74,68 @@ object SabrMediaSourceFactory {
         if (startPositionMs > 0) sessionState.lastSeekAtMs = System.currentTimeMillis()
 
         // The streaming request is made as the client that minted the token and the URL.
-        val dataSource = SabrDataSource(info.clientUserAgent.ifEmpty { DEFAULT_USER_AGENT })
+        val dataSource = SabrDataSource(info.clientUserAgent.ifEmpty { DEFAULT_USER_AGENT }, http)
         val controller = SabrStreamController(dataSource, sessionState)
         val reloadHeight = info.targetHeight.takeIf { it > 0 } ?: info.videoHeight
         val reloadCodec = VideoCodecUtils.codecKeyFromMimeType(info.videoMimeType)
         // A stable content-playback nonce across reloads: a fresh one reads as a new session and re-triggers the reload demand.
         val sessionCpn = sessionState.cpn
         val reloadResolver: (suspend (SabrEvent.ReloadRequired) -> SabrStreamInfo?)? = reloader?.let { r ->
-            { event -> r.reload(videoId, event, reloadHeight, reloadCodec, sessionCpn.ifEmpty(SabrCpn::generate), info.clientNameId) }
+            { event ->
+                val fresh = r.reload(videoId, event, reloadHeight, reloadCodec, sessionCpn.ifEmpty(SabrCpn::generate), info.clientNameId)
+                if (fresh != null && info.audioOnly) {
+                    fresh.copy(videoItag = 0, videoLmt = 0L, videoXtags = "", videoMimeType = "", videoHeight = 0, targetHeight = 0, audioOnly = true)
+                } else {
+                    fresh
+                }
+            }
         }
         val orchestrator = SabrOrchestrator(controller, poTokens, reloadResolver)
 
         val audioFactory = SabrExoPlayerDataSource.Factory(orchestrator.audioBuffer, orchestrator.videoBuffer).setAudio(true)
-        val videoFactory = SabrExoPlayerDataSource.Factory(orchestrator.audioBuffer, orchestrator.videoBuffer).setAudio(false)
         fun item(kind: String, mime: String, isAudio: Boolean): MediaItem {
             val builder = MediaItem.Builder()
-                .setUri(Uri.parse("sabr://$videoId/$kind"))
+                .setUri("sabr://$videoId/$kind".toUri())
                 .setMediaId(mediaId)
                 .setMediaMetadata(mediaMetadata)
             containerMimeType(mime, isAudio)?.let { builder.setMimeType(it) }
             return builder.build()
         }
-        val audioSource = ProgressiveMediaSource.Factory(audioFactory).createMediaSource(item("audio", info.audioMimeType, true))
-        val videoSource = ProgressiveMediaSource.Factory(videoFactory).createMediaSource(item("video", info.videoMimeType, false))
+        val audioSource = (if (startPositionMs > 0L) {
+            ProgressiveMediaSource.Factory(
+                audioFactory,
+                SabrTimestampOffsetExtractorsFactory(
+                    baseOffsetUsProvider = { orchestrator.baseOffsetMs * 1_000L },
+                    dropNegativeSamples = !info.audioOnly,
+                ),
+            )
+        } else {
+            ProgressiveMediaSource.Factory(audioFactory)
+        }).setContinueLoadingCheckIntervalBytes(AUDIO_LOADING_CHECK_INTERVAL_BYTES)
+            .createMediaSource(item("audio", info.audioMimeType, true))
+
+        if (info.audioOnly) {
+            Log.d(TAG, "SABR audio-only source $videoId audio=${info.audioItag} startPos=${startPositionMs}ms")
+            return SabrMediaSourceResult(audioSource, orchestrator)
+        }
+
+        val videoFactory = SabrExoPlayerDataSource.Factory(orchestrator.audioBuffer, orchestrator.videoBuffer).setAudio(false)
+        val videoSource = if (startPositionMs > 0L) {
+            ProgressiveMediaSource.Factory(
+                videoFactory,
+                SabrTimestampOffsetExtractorsFactory(
+                    baseOffsetUsProvider = { orchestrator.baseOffsetMs * 1_000L },
+                    dropNegativeSamples = false,
+                ),
+            ).createMediaSource(item("video", info.videoMimeType, false))
+        } else {
+            ProgressiveMediaSource.Factory(videoFactory).createMediaSource(item("video", info.videoMimeType, false))
+        }
         Log.d(TAG, "SABR source $videoId audio=${info.audioItag} video=${info.videoItag} startPos=${startPositionMs}ms")
-        return SabrMediaSourceResult(MergingMediaSource(true, true, videoSource, audioSource), orchestrator)
+        return SabrMediaSourceResult(
+            MergingMediaSource(true, true, SabrCompositeSequenceableLoaderFactory, videoSource, audioSource),
+            orchestrator,
+        )
     }
 
     private fun containerMimeType(mimeType: String, isAudio: Boolean): String? {

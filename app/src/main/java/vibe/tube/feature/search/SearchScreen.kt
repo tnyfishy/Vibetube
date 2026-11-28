@@ -1,6 +1,10 @@
 package vibe.tube.feature.search
 
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
+import vibe.tube.ui.components.pressScale
+
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 
@@ -39,17 +43,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SearchBarDefaults
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,9 +67,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import vibe.tube.R
 import vibe.tube.feature.home.FeedItemContent
@@ -80,7 +87,7 @@ import vibe.tube.youtube.model.SearchSort
 import vibe.tube.youtube.model.VideoItem
 import vibe.tube.ui.components.ShortsShelf
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SearchScreen(
     onBack: () -> Unit,
@@ -105,6 +112,12 @@ fun SearchScreen(
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
     val showingResults = ui.submitted != null && results != null
+    val headerFadePx = with(androidx.compose.ui.platform.LocalDensity.current) { 56.dp.toPx() }
+    val headerProgress: () -> Float = {
+        val (index, offset) = if (showingResults) gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+            else listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        if (index > 0) 1f else offset / headerFadePx
+    }
     val scrolled by remember(showingResults) {
         derivedStateOf {
             if (showingResults) gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0
@@ -123,36 +136,49 @@ fun SearchScreen(
 
     LaunchedEffect(Unit) {
         if (ui.submitted == null) {
-            delay(searchOpenMs(160).toLong())
+            delay(searchOpenMs(110).toLong())
             runCatching { focus.requestFocus() }
         }
     }
 
+    // One progress drives the whole page: the field grows out of the search that was tapped while the page fades in
+    // over the one behind it, and shrinks back into it on the way out (a predictive back gesture scrubs it).
     val transition = visibilityScope?.transition
-    val bodyAlpha: State<Float> = if (transition != null) {
-        transition.animateFloat(transitionSpec = { tween(if (targetState == EnterExitState.Visible) searchOpenMs(220) else vibe.tube.ui.components.searchCloseMs(220)) }, label = "searchBody") { if (it == EnterExitState.Visible) 1f else 0f }
+    val reduced = vibe.tube.ui.theme.LocalReducedMotion.current
+    val reveal: State<Float> = if (transition != null && !reduced) {
+        transition.animateFloat(transitionSpec = { if (targetState == EnterExitState.Visible) SearchOpenSpring else SearchCloseSpring }, label = "searchReveal") { if (it == EnterExitState.Visible) 1f else 0f }
     } else {
         remember { mutableStateOf(1f) }
     }
-    val leaving = transition != null && transition.targetState == EnterExitState.PostExit && !transition.isSeeking
-    Box(Modifier.fillMaxSize()) {
+    val origin = remember { vibe.tube.ui.components.SearchOrigin.bounds }
+    // While this page is composed its travelling magnifier replaces the tapped one, so the two never show at once.
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        vibe.tube.ui.components.SearchOrigin.covered = true
+        onDispose { vibe.tube.ui.components.SearchOrigin.covered = false }
+    }
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    Box(Modifier.fillMaxSize().drawBehind { drawRect(surfaceColor, alpha = reveal.value.coerceIn(0f, 1f)) }) {
     Scaffold(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         contentWindowInsets = WindowInsets(0),
         topBar = {
-            Box(Modifier.graphicsLayer { alpha = if (leaving) 0f else 1f }) {
-            HeaderSurface(scrolled) {
+            Box {
+            HeaderSurface(scrolled, containerAlpha = { reveal.value }, scrollProgress = headerProgress) {
                 SearchCapsule(
                     query = ui.input,
                     onQueryChange = viewModel::onInput,
                     onSearch = viewModel::submit,
                     onBack = onBack,
                     focus = focus,
+                    reveal = { reveal.value },
+                    origin = origin,
+                    closing = { transition?.targetState == EnterExitState.PostExit },
                     modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.xs),
                 )
                 if (ui.submitted != null) {
                     LazyRow(
-                        modifier = Modifier.padding(bottom = Spacing.sm),
+                        // The filters leave with the page: on the way back they fade before the field shrinks home.
+                        modifier = Modifier.padding(bottom = Spacing.sm).graphicsLayer { alpha = ((reveal.value - 0.45f) / 0.55f).coerceIn(0f, 1f) },
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = Spacing.gutter),
                         horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                     ) {
@@ -183,7 +209,7 @@ fun SearchScreen(
                                         label = { Text(stringResource(sortLabel(ui.sort))) },
                                         trailingIcon = { VIconImage(VIcon.ExpandMore, null) },
                                     )
-                                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }, shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)) {
+                                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }, shape = vibe.tube.ui.theme.VibeShape.menu) {
                                         SearchSort.entries.forEach { sort ->
                                             DropdownMenuItem(
                                                 text = { Text(stringResource(sortLabel(sort))) },
@@ -201,7 +227,11 @@ fun SearchScreen(
         },
     ) { inner ->
         val state = results
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = bodyAlpha.value }.background(MaterialTheme.colorScheme.surface)) {
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            val t = reveal.value
+            alpha = ((t - 0.35f) / 0.65f).coerceIn(0f, 1f)
+            translationY = (1f - t.coerceIn(0f, 1f)) * 24.dp.toPx()
+        }) {
         if (ui.submitted != null && state != null) {
             
             LaunchedEffect(state.items, ui.kind, ui.submitted) {
@@ -251,35 +281,54 @@ fun SearchScreen(
             LazyColumn(
                 Modifier.fillMaxSize().padding(inner),
                 state = listState,
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = LocalMiniPlayerPadding.current + Spacing.lg),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    start = Spacing.lg,
+                    end = Spacing.lg,
+                    top = Spacing.xs,
+                    bottom = LocalMiniPlayerPadding.current + Spacing.lg,
+                ),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
             ) {
                 if (ui.input.trim().length >= 2 && suggestions.isNotEmpty()) {
-                    itemsIndexed(suggestions, key = { _, it -> "s:$it" }) { index, suggestion ->
-                        ListItem(
-                            modifier = Modifier.clickable(role = Role.Button) { viewModel.submit(suggestion) }.revealFirst(index + 1),
+                    itemsIndexed(suggestions, key = { _, it -> "s:$it" }, contentType = { _, _ -> "suggestion" }) { index, suggestion ->
+                        SegmentedListItem(
+                            onClick = { viewModel.submit(suggestion) },
+                            shapes = vibe.tube.ui.components.vibeSegmentedShapes(index, suggestions.size),
+                            colors = vibe.tube.ui.components.vibeSegmentedColors(),
+                            modifier = Modifier.revealFirst(index + 1),
                             leadingContent = { VIconImage(VIcon.Search, null) },
-                            headlineContent = { Text(suggestion) },
-                        )
+                        ) {
+                            Text(suggestion)
+                        }
                     }
                 } else if (recent.isNotEmpty()) {
                     item {
                         Row(
-                            Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.xs, top = Spacing.sm).revealFirst(1),
+                            Modifier.fillMaxWidth().padding(bottom = Spacing.xs).revealFirst(1),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(stringResource(R.string.search_recent), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                            Text(
+                                stringResource(R.string.search_recent),
+                                style = MaterialTheme.typography.titleSmallEmphasized,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
                             TextButton(shapes = ButtonDefaults.shapes(), onClick = { confirmClear = true }) { Text(stringResource(R.string.action_clear)) }
                         }
                     }
-                    itemsIndexed(recent, key = { _, it -> "r:$it" }) { index, query ->
-                        ListItem(
-                            modifier = Modifier.clickable(role = Role.Button) { viewModel.submit(query) }.revealFirst(index + 2),
+                    itemsIndexed(recent, key = { _, it -> "r:$it" }, contentType = { _, _ -> "recent_query" }) { index, query ->
+                        SegmentedListItem(
+                            onClick = { viewModel.submit(query) },
+                            shapes = vibe.tube.ui.components.vibeSegmentedShapes(index, recent.size),
+                            colors = vibe.tube.ui.components.vibeSegmentedColors(),
+                            modifier = Modifier.revealFirst(index + 2),
                             leadingContent = { VIconImage(VIcon.History, null) },
-                            headlineContent = { Text(query) },
                             trailingContent = {
                                 TooltipIconButton(VIcon.Close, stringResource(R.string.action_remove), { viewModel.removeRecent(query) })
                             },
-                        )
+                        ) {
+                            Text(query)
+                        }
                     }
                 }
             }
@@ -299,7 +348,8 @@ fun SearchScreen(
 }
 
 @Composable
-private fun Modifier.revealFirst(index: Int): Modifier = if (index <= 12) staggeredReveal(index) else this
+// Suggestions follow the field in quickly: a short lead-in, a tight stagger and a brief fade.
+private fun Modifier.revealFirst(index: Int): Modifier = if (index <= 12) staggeredReveal(index, baseDelayMs = 60, stepMs = 22, durationMs = 220) else this
 
 private fun sortLabel(sort: SearchSort): Int = when (sort) {
     SearchSort.Relevance -> R.string.search_sort_relevance
@@ -348,53 +398,37 @@ private fun prioritiseChannelVideos(items: List<vibe.tube.youtube.model.FeedItem
     return out
 }
 
-private val SearchMorphIn = androidx.compose.animation.core.spring<Float>(dampingRatio = 1f, stiffness = 420f, visibilityThreshold = 0.001f)
-private val SearchMorphOut = androidx.compose.animation.core.spring<Float>(dampingRatio = 1f, stiffness = 900f * 1.10f * 1.10f, visibilityThreshold = 0.02f)
+// M3 Expressive spatial springs: opening settles with a touch of bounce, closing tucks straight back without one.
+private val SearchOpenSpring = androidx.compose.animation.core.spring<Float>(dampingRatio = 0.82f, stiffness = 560f, visibilityThreshold = 0.001f)
+private val SearchCloseSpring = androidx.compose.animation.core.spring<Float>(dampingRatio = 1f, stiffness = 700f, visibilityThreshold = 0.002f)
+
 
 @Composable
 internal fun SearchBackGlyph(progress: () -> Float, tint: androidx.compose.ui.graphics.Color, description: String, modifier: Modifier = Modifier) {
-    androidx.compose.foundation.Canvas(modifier.semantics { contentDescription = description }) {
-        val u = size.minDimension / 24f
-        val p = progress().coerceIn(0f, 1f)
-        fun mix(a: Float, b: Float, t: Float) = a + (b - a) * t
-        fun pt(x: Float, y: Float) = androidx.compose.ui.geometry.Offset(x * u, y * u)
-        val stroke = 2f * u
-        val cap = androidx.compose.ui.graphics.StrokeCap.Round
-        val tipX = 5.2f
-        
-        val sx = mix(13.8f, tipX, p)
-        val sy = mix(13.8f, 12f, p)
-        val ex = 19.6f
-        val ey = mix(19.6f, 12f, p)
-        drawLine(tint, pt(sx, sy), pt(ex, ey), stroke, cap)
-        
-        val lens = 1f - ((p - 0.05f) / 0.6f).coerceIn(0f, 1f)
-        if (lens > 0f) {
-            val len = kotlin.math.hypot(ex - sx, ey - sy).coerceAtLeast(0.001f)
-            val dx = (ex - sx) / len
-            val dy = (ey - sy) / len
-            val r = 5.6f * (0.3f + 0.7f * lens)
-            val cx = sx - dx * r
-            val cy = sy - dy * r
-            val hook = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
-            val gap = 360f * (1f - lens)
-            drawArc(
-                color = tint,
-                startAngle = hook + gap / 2f,
-                sweepAngle = 360f - gap,
-                useCenter = false,
-                topLeft = pt(cx - r, cy - r),
-                size = androidx.compose.ui.geometry.Size(2f * r * u, 2f * r * u),
-                style = androidx.compose.ui.graphics.drawscope.Stroke(stroke, cap = cap),
-            )
-        }
-        
-        val arms = ((p - 0.3f) / 0.7f).coerceIn(0f, 1f)
-        if (arms > 0f) {
-            val reach = 6.6f * arms
-            drawLine(tint, pt(tipX, 12f), pt(tipX + reach, 12f - reach), stroke, cap)
-            drawLine(tint, pt(tipX, 12f), pt(tipX + reach, 12f + reach), stroke, cap)
-        }
+    // The magnifier fades out as the back arrow fades in over it, each turning slightly, so one hands over to the other.
+    Box(modifier.semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
+        VIconImage(
+            VIcon.Search, null,
+            Modifier.matchParentSize().graphicsLayer {
+                val out = ((progress() - 0.15f) / 0.45f).coerceIn(0f, 1f)
+                alpha = 1f - out
+                rotationZ = -30f * out
+                val s = 1f - 0.2f * out
+                scaleX = s; scaleY = s
+            },
+            tint = tint,
+        )
+        VIconImage(
+            VIcon.ArrowBack, null,
+            Modifier.matchParentSize().graphicsLayer {
+                val inn = ((progress() - 0.3f) / 0.45f).coerceIn(0f, 1f)
+                alpha = inn
+                rotationZ = 30f * (1f - inn)
+                val s = 0.8f + 0.2f * inn
+                scaleX = s; scaleY = s
+            },
+            tint = tint,
+        )
     }
 }
 
@@ -406,73 +440,90 @@ internal fun SearchCapsule(
     onBack: () -> Unit,
     focus: FocusRequester,
     modifier: Modifier = Modifier,
+    onFocus: () -> Unit = {},
+    reveal: () -> Float = { 1f },
+    origin: androidx.compose.ui.geometry.Rect? = null,
+    /** The page is leaving: the field's fill fades out as it shrinks back into the tapped search. */
+    closing: () -> Boolean = { false },
 ) {
-    
-    val morph = remember { androidx.compose.animation.core.Animatable(0f) }
-    val reduced = vibe.tube.ui.theme.LocalReducedMotion.current
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    LaunchedEffect(Unit) {
-        if (reduced) morph.snapTo(1f) else morph.animateTo(1f, SearchMorphIn)
-    }
     val tint = MaterialTheme.colorScheme.onSurfaceVariant
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = modifier.height(48.dp),
+    val fill = MaterialTheme.colorScheme.surfaceContainerHigh
+    var place by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    // The field's outline at progress t: the tapped search's circle at 0, the whole capsule at 1.
+    fun outline(t: Float): androidx.compose.ui.geometry.Rect {
+        val full = androidx.compose.ui.geometry.Rect(0f, 0f, place.width, place.height)
+        val from = origin?.translate(-place.left, -place.top)
+            ?: androidx.compose.ui.geometry.Rect(full.right - full.height, 0f, full.right, full.bottom)
+        return androidx.compose.ui.geometry.lerp(from, full, t)
+    }
+    Box(
+        modifier = modifier.height(48.dp)
+            .onGloballyPositioned { place = it.boundsInRoot() }
+            .drawBehind {
+                val t = reveal()
+                val r = outline(t)
+                // Shrinking back into the tapped search, the fill fades out instead of vanishing with the page.
+                drawRoundRect(fill, alpha = if (closing()) (t / 0.35f).coerceIn(0f, 1f) else 1f, topLeft = r.topLeft, size = r.size,
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(kotlin.math.min(r.width, r.height) / 2f))
+            },
     ) {
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
 
             val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-            val pressed by press.collectIsPressedAsState()
-            val pressScale by androidx.compose.animation.core.animateFloatAsState(
-                targetValue = if (pressed && !reduced) 0.86f else 1f,
-                animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-                label = "backPress",
-            )
-            var leaving by remember { mutableStateOf(false) }
             Box(
                 Modifier
                     .size(48.dp)
+                    .graphicsLayer {
+                        // The glyph travels from the centre of the tapped search to its place at the start of the field.
+                        val t = reveal()
+                        val from = outline(0f).center
+                        translationX = (from.x - size.width / 2f) * (1f - t)
+                        translationY = (from.y - size.height / 2f) * (1f - t)
+                    }
                     .clickable(
                         interactionSource = press,
                         indication = null,
-                        enabled = !leaving,
                         role = Role.Button,
                         onClickLabel = stringResource(R.string.action_back),
                     ) {
-                        leaving = true
-                        scope.launch {
-                            
-                            if (!reduced) morph.animateTo(0f, SearchMorphOut)
-                            onBack()
-                        }
+                        onBack()
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 SearchBackGlyph(
-                    progress = { morph.value },
+                    progress = { reveal() },
                     tint = tint,
                     modifier = Modifier
                         .size(vibe.tube.ui.components.HeaderGlyphSize)
-                        .graphicsLayer {
-                            scaleX = pressScale
-                            scaleY = pressScale
-                        },
+                        .pressScale(press, 0.86f),
                     description = stringResource(R.string.action_back),
                 )
             }
+            val latestQuery by androidx.compose.runtime.rememberUpdatedState(query)
+            val latestOnQueryChange by androidx.compose.runtime.rememberUpdatedState(onQueryChange)
+            val queryState = androidx.compose.foundation.text.input.rememberTextFieldState(initialText = query)
+            LaunchedEffect(query) {
+                if (queryState.text.toString() != query) {
+                    queryState.edit { replace(0, length, query) }
+                }
+            }
+            LaunchedEffect(queryState) {
+                androidx.compose.runtime.snapshotFlow { queryState.text.toString() }.collect { current ->
+                    if (current != latestQuery) latestOnQueryChange(current)
+                }
+            }
             androidx.compose.foundation.text.BasicTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                singleLine = true,
+                state = queryState,
+                lineLimits = androidx.compose.foundation.text.input.TextFieldLineLimits.SingleLine,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { onSearch(query) }),
-                modifier = Modifier.weight(1f).focusRequester(focus),
-                decorationBox = { inner ->
+                onKeyboardAction = { onSearch(queryState.text.toString()) },
+                modifier = Modifier.weight(1f).focusRequester(focus).onFocusChanged { if (it.isFocused) onFocus() }
+                    .graphicsLayer { alpha = ((reveal() - 0.72f) / 0.28f).coerceIn(0f, 1f) },
+                decorator = { inner ->
                     Box(contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) {
+                        if (queryState.text.isEmpty()) {
                             Text(stringResource(R.string.search_placeholder), style = MaterialTheme.typography.bodyLarge, color = tint, maxLines = 1)
                         }
                         inner()
@@ -480,7 +531,9 @@ internal fun SearchCapsule(
                 },
             )
             if (query.isNotEmpty()) {
-                TooltipIconButton(VIcon.Close, stringResource(R.string.action_clear), { onQueryChange("") })
+                Box(Modifier.graphicsLayer { alpha = ((reveal() - 0.6f) / 0.4f).coerceIn(0f, 1f) }) {
+                    TooltipIconButton(VIcon.Close, stringResource(R.string.action_clear), { onQueryChange("") })
+                }
             }
         }
     }

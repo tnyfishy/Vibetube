@@ -2,6 +2,7 @@ package vibe.tube.data
 
 import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +38,27 @@ import java.util.Locale
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class PersistenceTest {
+    @Test fun oversizedLegacyCacheIsDiscardedWithoutDeletingHistoryOrOtherFeeds() = runBlocking {
+        val cache = RoomFeedCache(db.feedCache(), Fixtures.json)
+        val repo = LocalHistoryRepository(db.playbackHistory(), db.searchHistory(), Clock { now })
+        repo.recordProgress("guest", "watched", "Video", null, null, 300, 50_000, 300_000)
+        db.feedCache().put(vibe.tube.data.db.FeedCacheEntity("bad-history", "acc/primary", "history",
+            " ".repeat(3 * 1024 * 1024), now))
+        cache.write("other-feed", "acc/primary", "home", listOf(video("other")), now)
+        assertNull(cache.read("bad-history"))
+        assertEquals(1, db.feedCache().count())
+        assertEquals("other", cache.read("other-feed")!!.items.single().id)
+        assertEquals("watched", repo.recentPlayback("guest").first().single().videoId)
+    }
+
+    @Test fun oversizedUtf8PayloadIsNotPersisted() = runBlocking {
+        val cache = RoomFeedCache(db.feedCache(), Fixtures.json)
+        cache.write("history", "acc/primary", "history", listOf(video("small")), now)
+        cache.write("history", "acc/primary", "history", listOf(video("large").copy(title = "漢".repeat(200_000))), now)
+        assertNull(cache.read("history"))
+        assertEquals(0, db.feedCache().count())
+    }
+
 
     private lateinit var db: AppDatabase
     private var now = 1_000_000L
@@ -117,7 +139,8 @@ class PersistenceTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val first = SettingsRepository(PreferenceDataStoreFactory.create(scope = scope, produceFile = { file }), scope)
         assertEquals(AppSettings(), first.settings.first())
-        first.update { it.copy(themeMode = ThemeMode.Amoled, dynamicColor = false, mobileQuality = QualityCap.P360, privateMode = true, contentRegion = "VN", uiLanguage = "vi") }
+        assertFalse(first.settings.first().aiEnabled)
+        first.update { it.copy(themeMode = ThemeMode.Amoled, dynamicColor = false, mobileQuality = QualityCap.P360, saveLocalHistory = false, contentRegion = "VN", uiLanguage = "vi", aiEnabled = true) }
         scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
         val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val second = SettingsRepository(PreferenceDataStoreFactory.create(scope = scope2, produceFile = { file }), scope2)
@@ -125,35 +148,29 @@ class PersistenceTest {
         assertEquals(ThemeMode.Amoled, s.themeMode)
         assertFalse(s.dynamicColor)
         assertEquals(QualityCap.P360, s.mobileQuality)
-        assertTrue(s.privateMode)
+        assertFalse(s.saveLocalHistory)
         assertFalse(s.recordsLocalHistory)
         assertEquals("VN", s.contentLocale(Locale("en", "US")).region)
         assertEquals("vi", s.uiLanguage)
+        assertTrue(s.aiEnabled)
         scope2.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
         file.delete()
         Unit
     }
 
     @Test
-    fun privacySwitchesAreMutuallyExclusiveAndCanBothBeOff() = runBlocking {
+    fun retiredPrivateModeKeepsHistoryOffUntilItIsTurnedBackOn() = runBlocking {
         val file = File.createTempFile("privacy", ".preferences_pb").apply { delete() }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val repo = SettingsRepository(PreferenceDataStoreFactory.create(scope = scope, produceFile = { file }), scope)
+        val store = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
+        val repo = SettingsRepository(store, scope)
         try {
-            repo.update { it.copy(privateMode = true) }
-            val private = repo.settings.first()
-            assertTrue(private.privateMode)
-            assertFalse(private.saveLocalHistory)
-            assertFalse(private.recordsLocalHistory)
+            store.edit { it[androidx.datastore.preferences.core.booleanPreferencesKey("private_mode")] = true }
+            assertFalse(repo.settings.first().recordsLocalHistory)
             repo.update { it.copy(saveLocalHistory = true) }
-            val history = repo.settings.first()
-            assertTrue(history.saveLocalHistory)
-            assertFalse(history.privateMode)
-            assertTrue(history.recordsLocalHistory)
+            assertTrue(repo.settings.first().recordsLocalHistory)
             repo.update { it.copy(saveLocalHistory = false) }
-            val off = repo.settings.first()
-            assertFalse(off.saveLocalHistory)
-            assertFalse(off.privateMode)
+            assertFalse(repo.settings.first().recordsLocalHistory)
         } finally { scope.coroutineContext[kotlinx.coroutines.Job]!!.cancel(); file.delete() }
         Unit
     }

@@ -3,6 +3,9 @@ package vibe.tube.data.repo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -84,7 +87,14 @@ class FeedEnvironment(
     val maxCacheAgeMillis: Long = 24L * 60 * 60 * 1000,
     val retryDelaysMillis: List<Long> = listOf(400L, 1_200L),
     val emptyRetryDelayMillis: Long = 700L,
-)
+    val processingDispatcher: CoroutineDispatcher = Dispatchers.Default,
+) {
+    // One bounded, account-scoped history window. Never persisted and never reused across days.
+    internal var historyWindow: HistoryWindow? = null
+}
+
+internal data class HistoryWindow(val key: String, val items: List<FeedItem>, val continuation: String?,
+    val savedAt: Long, val day: java.time.LocalDate)
 
 class FeedController(
     private val spec: FeedSpec,
@@ -132,6 +142,7 @@ class FeedController(
     fun reload(clearItems: Boolean = false) {
         val key = currentKey ?: return
         val scope = keyScope ?: return
+        if (spec.type == "history") env.historyWindow = null
         generation++
         val gen = generation
         if (clearItems) mutableState.value = FeedState(scopeKey = key.scope, guest = key.scope == GUEST_SCOPE)
@@ -171,7 +182,11 @@ class FeedController(
         }
     }
 
-    fun loadMore() {
+    fun loadMore() = loadMoreWhile { false }
+
+    // Date searches can cross many pages. Publish in bounded batches instead of rebuilding
+    // the entire history UI after every network response. The predicate runs off the UI thread.
+    fun loadMoreWhile(shouldContinue: (List<FeedItem>) -> Boolean) {
         val key = currentKey ?: return
         val scope = keyScope ?: return
         val snapshot = mutableState.value
@@ -180,34 +195,45 @@ class FeedController(
         val gen = generation
         mutableState.value = snapshot.copy(phase = FeedPhase.LoadingMore, loadMoreFailed = false)
         activeJob = scope.launch {
+            var accumulated = snapshot.items
+            var token: String? = cont
             try {
                 val call = buildCall(key) ?: return@launch
                 val fetch = spec.fetcherFor(key.scope == GUEST_SCOPE)
-                val seen = snapshot.items.mapTo(HashSet()) { it.key() }
-                var token: String? = cont
-                var fresh: List<FeedItem> = emptyList()
-                var hops = 0
-                while (token != null && fresh.isEmpty() && hops <= MAX_EMPTY_HOPS) {
-                    val page = withRetry { fetch(call, token) }
-                    if (!isCurrent(key, gen)) return@launch
-                    fresh = page.items.filter { seen.add(it.key()) }
-                    token = page.continuation
-                    hops++
-                }
+                val seen = withContext(env.processingDispatcher) { snapshot.items.mapTo(HashSet()) { it.key() } }
+                var pages = 0
+                do {
+                    var fresh: List<FeedItem> = emptyList()
+                    var hops = 0
+                    while (token != null && fresh.isEmpty() && hops <= MAX_EMPTY_HOPS) {
+                        val requested = token
+                        val page = withRetry { fetch(call, requested) }
+                        if (!isCurrent(key, gen)) return@launch
+                        fresh = withContext(env.processingDispatcher) { page.items.filter { seen.add(it.key()) } }
+                        token = page.continuation.takeUnless { it == requested }
+                        hops++
+                    }
+                    accumulated = withContext(env.processingDispatcher) { accumulated + fresh }
+                    pages++
+                } while (token != null && pages < 8 && withContext(env.processingDispatcher) { shouldContinue(accumulated) })
                 val existing = mutableState.value
                 mutableState.value = existing.copy(
-                    items = existing.items + fresh,
+                    items = accumulated,
                     continuation = token,
                     phase = FeedPhase.Idle,
                     loadMoreFailed = false,
                 )
+                retainHistory(key, accumulated, token)
+                android.util.Log.i("FeedPerf", "${spec.type} loadMore: pages=$pages total=${accumulated.size}")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AppError.SessionExpired) {
                 handleExpired(key, gen, e)
             } catch (e: Exception) {
                 if (isCurrent(key, gen)) {
-                    mutableState.value = mutableState.value.copy(phase = FeedPhase.Idle, loadMoreFailed = true)
+                    mutableState.value = mutableState.value.copy(items = accumulated, continuation = token,
+                        phase = FeedPhase.Idle, loadMoreFailed = true)
+                    retainHistory(key, accumulated, token)
                 }
             }
         }
@@ -217,13 +243,21 @@ class FeedController(
 
     private fun cacheKey(key: Key) = "${key.scope}|${key.locale.tag}|${spec.type}|${spec.extra}"
 
+    private fun retainHistory(key: Key, items: List<FeedItem>, continuation: String?) {
+        if (spec.type == "history" && key.scope != GUEST_SCOPE && items.size <= 15_000) {
+            env.historyWindow = HistoryWindow(cacheKey(key), items, continuation, env.clock.nowMillis(), java.time.LocalDate.now())
+        }
+    }
+
     private suspend fun initialLoad(key: Key, gen: Long) {
         if (spec.requiresAuth && key.scope == GUEST_SCOPE && spec.guestFetch == null) {
             mutableState.value = mutableState.value.copy(phase = FeedPhase.Idle, failure = FeedFailure.LoginRequired, guest = true)
             return
         }
         if (spec.cacheable) {
-            val cached = env.cache.read(cacheKey(key))
+            val cached = try { env.cache.read(cacheKey(key)) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null } // A cache miss must not prevent loading the feed.
             val now = env.clock.nowMillis()
             if (cached != null && now - cached.fetchedAt <= env.maxCacheAgeMillis && isCurrent(key, gen)) {
                 mutableState.value = mutableState.value.copy(
@@ -235,7 +269,7 @@ class FeedController(
             }
         }
         val scope = keyScope ?: return
-        val job = scope.launch { fetchFirst(key, gen) }
+        val job = scope.launch { fetchFirst(key, gen, restoreHistory = true) }
         activeJob = job
         firstJob = job
     }
@@ -252,7 +286,7 @@ class FeedController(
         return ProviderCall(key.locale, auth)
     }
 
-    private suspend fun fetchFirst(key: Key, gen: Long) {
+    private suspend fun fetchFirst(key: Key, gen: Long, restoreHistory: Boolean = false) {
         val started = env.clock.nowMillis()
         val before = mutableState.value
         mutableState.value = before.copy(
@@ -288,7 +322,7 @@ class FeedController(
             if (spec.type == "home" && before.items.isNotEmpty()) {
                 val known = before.items.mapTo(HashSet()) { it.key() }
                 var hops = 0
-                while (result.continuation != null && hops < 2 && result.items.count { it.key() !in known } < result.items.size / 2) {
+                while (result.continuation != null && hops < 1 && result.items.count { it.key() !in known } < result.items.size / 2) {
                     hops++
                     val more = withRetry { fetch(call, result.continuation) }
                     val (fresh, seenBefore) = (result.items + more.items).distinctBy { it.key() }.partition { it.key() !in known }
@@ -298,6 +332,16 @@ class FeedController(
             if (spec.type == "channels" && before.items.isNotEmpty()) {
                 val freshById = result.items.associateBy { it.key() }
                 result = result.copy(items = (before.items.map { freshById[it.key()] ?: it } + result.items).distinctBy { it.key() })
+            }
+            val diskCacheItems = result.items
+            val saved = env.historyWindow?.takeIf {
+                restoreHistory && spec.type == "history" && it.key == cacheKey(key) &&
+                    it.day == java.time.LocalDate.now() && env.clock.nowMillis() - it.savedAt in 0..300_000
+            }
+            if (saved != null && result.items.isNotEmpty()) {
+                result = withContext(env.processingDispatcher) {
+                    result.copy(items = (result.items + saved.items).distinctBy { it.key() }, continuation = saved.continuation)
+                }
             }
             page = result
             if (!isCurrent(key, gen)) return
@@ -320,8 +364,10 @@ class FeedController(
                 loadedFromNetwork = true,
             )
             if (spec.cacheable && key.scope != GUEST_SCOPE) {
-                env.cache.write(cacheKey(key), key.scope, spec.type, result.items, env.clock.nowMillis())
+                // Persist the server page, not the potentially huge in-memory history window.
+                env.cache.write(cacheKey(key), key.scope, spec.type, diskCacheItems, env.clock.nowMillis())
             }
+            android.util.Log.i("FeedPerf", "${spec.type} firstPage: items=${result.items.size} ms=${env.clock.nowMillis() - started}")
         } catch (e: CancellationException) {
             throw e
         } catch (e: AppError.SessionExpired) {

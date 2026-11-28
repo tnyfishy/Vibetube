@@ -40,8 +40,10 @@ internal fun VersionCard(origin: Rect?, onDismiss: () -> Unit) {
     var closing by remember { mutableStateOf(false) }
     var host by remember { mutableStateOf(Rect.Zero) }
     var cardSize by remember { mutableStateOf(IntSize.Zero) }
-    fun close() { if (!closing) { closing = true; scope.launch { if (!reduced) p.animateTo(0f, tween(180)); onDismiss() } } }
-    LaunchedEffect(Unit) { if (reduced) p.snapTo(1f) else p.animateTo(1f, tween(300)) }
+    val openSpec = vibe.tube.ui.theme.VibeMotion.spatial<Float>()
+    val closeSpec = vibe.tube.ui.theme.VibeMotion.fastSpatial<Float>()
+    fun close() { if (!closing) { closing = true; scope.launch { if (!reduced) p.animateTo(0f, closeSpec); onDismiss() } } }
+    LaunchedEffect(Unit) { if (reduced) p.snapTo(1f) else p.animateTo(1f, openSpec) }
     val clipboard = LocalClipboardManager.current
     val build = "VibeTube ${BuildConfig.VERSION_NAME}\nVersion code: ${BuildConfig.VERSION_CODE}\nBuild type: ${BuildConfig.BUILD_TYPE}\nPackage: ${BuildConfig.APPLICATION_ID}"
     Dialog(onDismissRequest = ::close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false, dismissOnClickOutside = false)) {
@@ -68,13 +70,13 @@ internal fun VersionCard(origin: Rect?, onDismiss: () -> Unit) {
                 Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp)
                     .graphicsLayer { alpha = ((p.value-.15f)/.85f).coerceIn(0f,1f) }) {
                     Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.foundation.Image(painterResource(R.drawable.ic_brand_mark), null, Modifier.size(36.dp))
+                        androidx.compose.foundation.Image(painterResource(R.drawable.vibe_logo), null, Modifier.size(36.dp))
                         Spacer(Modifier.width(12.dp)); Wordmark("VibeTube", Modifier.weight(1f))
                         TooltipIconButton(VIcon.Close, stringResource(R.string.action_close), ::close)
                     }
                     Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", Modifier.padding(horizontal = 24.dp, vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
                     Text("${BuildConfig.BUILD_TYPE} · ${BuildConfig.APPLICATION_ID}", Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { clipboard.setText(AnnotatedString(build)) }, modifier = Modifier.padding(horizontal = 12.dp)) { Text(stringResource(R.string.version_copy)) }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(build)) }, modifier = Modifier.padding(horizontal = 12.dp), shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.version_copy)) }
                     HorizontalDivider(Modifier.padding(horizontal = 24.dp))
                     vibe.tube.update.UpdatePanel()
                 }

@@ -42,6 +42,11 @@ class ClientGateRegistry(
         return true
     }
 
+    /** Clears accumulated refusal strikes once a client serves a stream cleanly. */
+    fun reportSuccess(client: String?) {
+        key(client)?.let { refusalStrikes.remove(it) }
+    }
+
     /** Records what a refused googlevideo [url] says about the client that minted it. */
     fun reportDenied(url: String?): StreamDenialKind {
         val kind = StreamDenialClassifier.kind(url, clockMs() / 1000)

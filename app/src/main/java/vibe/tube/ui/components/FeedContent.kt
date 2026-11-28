@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -116,6 +117,7 @@ fun FeedContent(
     onLogin: () -> Unit,
     modifier: Modifier = Modifier,
     gridState: LazyGridState = rememberLazyGridState(),
+    cacheWindow: LazyLayoutCacheWindow = DefaultFeedCacheWindow,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     indicatorTopPadding: androidx.compose.ui.unit.Dp = contentPadding.calculateTopPadding(),
     emptyTitle: String = stringResource(R.string.feed_empty_title),
@@ -127,6 +129,7 @@ fun FeedContent(
     header: (LazyGridScope.() -> Unit)? = null,
                                                                                            
     itemFilter: ((FeedItem) -> Boolean)? = null,
+    fullWidthItem: ((FeedItem) -> Boolean)? = null,
     groupTitle: ((FeedItem) -> String?)? = null,
     itemContent: @Composable (FeedItem, List<VideoItem>) -> Unit,
 ) {
@@ -169,6 +172,7 @@ fun FeedContent(
         LazyVerticalGrid(
             columns = columns,
             state = gridState,
+            cacheWindow = cacheWindow,
             contentPadding = PaddingValues(
                 start = Spacing.gutter,
                 end = Spacing.gutter,
@@ -219,10 +223,15 @@ fun FeedContent(
                 }
             } else {
                 if (groupTitle == null) {
-                    items(visible.size, key = { visible[it].gridKey() }, contentType = { visible[it]::class.simpleName }) { index -> itemContent(visible[index], queue) }
+                    items(
+                        count = visible.size,
+                        key = { visible[it].gridKey() },
+                        span = fullWidthItem?.let { isFull -> { if (isFull(visible[it])) GridItemSpan(maxLineSpan) else GridItemSpan(1) } },
+                        contentType = { visible[it]::class.simpleName },
+                    ) { index -> itemContent(visible[index], queue) }
                 } else visible.forEachIndexed { index, entry ->
-                    val title = groupTitle?.invoke(entry)
-                    if (title != null && (index == 0 || title != groupTitle?.invoke(visible[index - 1]))) {
+                    val title = groupTitle.invoke(entry)
+                    if (title != null && (index == 0 || title != groupTitle.invoke(visible[index - 1]))) {
                         item(key = "group:$index:$title", span = { GridItemSpan(maxLineSpan) }) { Text(title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(vertical = Spacing.sm)) }
                     }
                     item(key = entry.gridKey(), contentType = entry::class.simpleName) { itemContent(entry, queue) }
@@ -244,6 +253,8 @@ fun FeedContent(
     }
 
     val currentLoadMore by rememberUpdatedState(onLoadMore)
+    val actions = LocalVideoActions.current
+    val currentActions by rememberUpdatedState(actions)
     val total = visible.size
     LaunchedEffect(gridState, total) {
         snapshotFlow {
@@ -255,8 +266,28 @@ fun FeedContent(
             .filter { it }
             .collect { currentLoadMore() }
     }
+    val videosByKey = remember(visible) {
+        buildMap<Any, VideoItem> {
+            for (item in visible) {
+                if (item is VideoItem) put(item.gridKey(), item)
+            }
+        }
+    }
+    LaunchedEffect(gridState, videosByKey) {
+        if (videosByKey.isEmpty()) return@LaunchedEffect
+        snapshotFlow {
+            gridState.layoutInfo.visibleItemsInfo
+                .mapNotNull { videosByKey[it.key] }
+                .take(vibe.tube.player.StreamPreloader.DEFAULT_IDLE_LIMIT)
+        }
+            .distinctUntilChanged { a, b -> a.size == b.size && a.indices.all { a[it].id == b[it].id } }
+            .collect { visibleVideos ->
+                if (visibleVideos.isNotEmpty()) currentActions.preloadVisible(visibleVideos)
+            }
+    }
 }
 
-private const val LOAD_MORE_THRESHOLD = 6
+private const val LOAD_MORE_THRESHOLD = 10
+private val DefaultFeedCacheWindow = LazyLayoutCacheWindow(aheadFraction = 1.5f, behindFraction = 0.75f)
 
 fun VideoItem.looksLikeShort(): Boolean = isShort || (durationSeconds?.let { it in 1..60 } == true)

@@ -22,10 +22,22 @@ enum class AppPalette(val seedHue: Float, val seedChroma: Float) {
 fun paletteScheme(palette: AppPalette, dark: Boolean): ColorScheme {
     if (palette == AppPalette.Vibe) return if (dark) VibeDarkColorScheme else VibeLightColorScheme
     if (palette == AppPalette.Classic) return if (dark) ClassicDarkColorScheme else ClassicLightColorScheme
-    val h = palette.seedHue
-    val primary = Tonal(h, palette.seedChroma)
-    val secondary = Tonal(h, palette.seedChroma / 2.4f)
-    val tertiary = Tonal(h + 60f, palette.seedChroma / 2f)
+    return tonalScheme(palette.seedHue, palette.seedChroma, dark)
+}
+
+/**
+ * A full scheme grown from one colour (an artwork's, say) with the same tone ladder as the palettes, so its roles keep
+ * their contrast in light and dark. A near-grey seed gives a quiet, low-chroma scheme rather than an invented hue.
+ */
+fun seedScheme(seed: Color, dark: Boolean): ColorScheme {
+    val (hue, chroma) = hueChroma(seed)
+    return tonalScheme(hue, chroma.coerceIn(4f, 48f), dark)
+}
+
+private fun tonalScheme(h: Float, seedChroma: Float, dark: Boolean): ColorScheme {
+    val primary = Tonal(h, seedChroma)
+    val secondary = Tonal(h, seedChroma / 2.4f)
+    val tertiary = Tonal(h + 60f, seedChroma / 2f)
     val neutral = Tonal(h, 4f)
     val neutralVariant = Tonal(h, 8f)
     val error = Tonal(25f, 84f)
@@ -100,6 +112,20 @@ private fun labToLinearSrgb(l: Float, a: Float, b: Float): FloatArray {
         -0.9692660f * x + 1.8760108f * y + 0.0415560f * z,
         0.0556434f * x - 0.2040259f * y + 1.0572252f * z,
     )
+}
+
+/** CIE LCh hue (degrees) and chroma of an sRGB colour, the inverse of [labToColor]. */
+internal fun hueChroma(color: Color): Pair<Float, Float> {
+    fun lin(c: Float) = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
+    val r = lin(color.red); val g = lin(color.green); val b = lin(color.blue)
+    val x = (0.4124564f * r + 0.3575761f * g + 0.1804375f * b) / 0.95047f
+    val y = 0.2126729f * r + 0.7151522f * g + 0.0721750f * b
+    val z = (0.0193339f * r + 0.1191920f * g + 0.9503041f * b) / 1.08883f
+    fun f(t: Float) = if (t > 0.008856f) Math.cbrt(t.toDouble()).toFloat() else 7.787f * t + 16f / 116f
+    val a = 500f * (f(x) - f(y))
+    val bb = 200f * (f(y) - f(z))
+    val hue = Math.toDegrees(kotlin.math.atan2(bb, a).toDouble()).toFloat().let { if (it < 0f) it + 360f else it }
+    return hue to kotlin.math.sqrt(a * a + bb * bb)
 }
 
 private fun gamma(v: Float): Float {

@@ -8,6 +8,7 @@ import vibe.tube.youtube.model.CommentsPage
 object CommentsParser {
 
     fun parse(root: JsonElement): CommentsPage {
+        val emojis = emojiCatalog(root)
         val commentEntities = HashMap<String, JsonElement>()
         WatchParser.entityPayloads(root).forEach { payload ->
             (payload as? kotlinx.serialization.json.JsonObject)?.values?.forEach { e ->
@@ -26,12 +27,12 @@ object CommentsParser {
             val body = action.at("reloadContinuationItemsCommand") ?: action.at("appendContinuationItemsAction") ?: continue
             for (item in body.at("continuationItems").list()) {
                 item.at("commentThreadRenderer")?.let { thread ->
-                    parseThread(thread, commentEntities)?.let(comments::add)
+                    parseThread(thread, commentEntities, emojis)?.let(comments::add)
                 }
                 item.at("commentViewModel")?.let { vm ->
-                    parseView(vm.at("commentViewModel") ?: vm, commentEntities, thread = null)?.let(comments::add)
+                    parseView(vm.at("commentViewModel") ?: vm, commentEntities, thread = null, emojis = emojis)?.let(comments::add)
                 }
-                item.at("commentRenderer")?.let { parseLegacy(it, null)?.let(comments::add) }
+                item.at("commentRenderer")?.let { parseLegacy(it, null, emojis)?.let(comments::add) }
                 item.at("continuationItemRenderer")?.let { FeedParser.tokenOf("continuationItemRenderer", it)?.let { t -> continuation = t } }
                 item.at("commentsHeaderRenderer")?.let { header ->
                     total = header.at("countText").textOf() ?: header.at("titleText").textOf()
@@ -54,18 +55,18 @@ object CommentsParser {
         )
     }
 
-    private fun parseThread(thread: JsonElement, entities: Map<String, JsonElement>): Comment? {
+    private fun parseThread(thread: JsonElement, entities: Map<String, JsonElement>, emojis: Map<String, String>): Comment? {
         val previewReplies = thread.path("replies", "commentRepliesRenderer", "contents").list().mapNotNull { item ->
-            item.at("commentRenderer")?.let { parseLegacy(it, null) }
-                ?: item.at("commentViewModel")?.let { vm -> parseView(vm.at("commentViewModel") ?: vm, entities, null) }
+            item.at("commentRenderer")?.let { parseLegacy(it, null, emojis) }
+                ?: item.at("commentViewModel")?.let { vm -> parseView(vm.at("commentViewModel") ?: vm, entities, null, emojis = emojis) }
         }.map { it.copy(isReply = true) }.distinctBy { it.id }
         val replyToken = thread.path("replies", "commentRepliesRenderer").let {
             it?.firstObject("continuationItemRenderer")?.let { c -> FeedParser.tokenOf("continuationItemRenderer", c) }
         }
         thread.at("commentViewModel")?.let { vm ->
-            return parseView(vm.at("commentViewModel") ?: vm, entities, thread, replyToken)?.let { it.copy(replyParams = thread.firstString("createReplyParams") ?: it.replyParams, previewReplies = previewReplies) }
+            return parseView(vm.at("commentViewModel") ?: vm, entities, thread, replyToken, emojis)?.let { it.copy(replyParams = thread.firstString("createReplyParams") ?: it.replyParams, previewReplies = previewReplies) }
         }
-        thread.at("comment")?.at("commentRenderer")?.let { return parseLegacy(it, replyToken)?.let { c -> c.copy(replyParams = thread.firstString("createReplyParams") ?: c.replyParams, previewReplies = previewReplies) } }
+        thread.at("comment")?.at("commentRenderer")?.let { return parseLegacy(it, replyToken, emojis)?.let { c -> c.copy(replyParams = thread.firstString("createReplyParams") ?: c.replyParams, previewReplies = previewReplies) } }
         return null
     }
 
@@ -74,6 +75,7 @@ object CommentsParser {
         entities: Map<String, JsonElement>,
         thread: JsonElement?,
         replyToken: String? = null,
+        emojis: Map<String, String>,
     ): Comment? {
         val key = vm.at("commentKey").str ?: return null
         val entity = entities[key] ?: return null
@@ -91,6 +93,7 @@ object CommentsParser {
             authorAvatar = author.at("avatarThumbnailUrl").str,
             text = props.at("content").at("content").str.orEmpty(),
             links = props.at("content").textLinks(),
+            emojis = props.at("content").textEmojis(emojis),
             publishedText = props.at("publishedTime").str,
             likeCountText = (if (toolbarState.at("likeState").str == "TOOLBAR_LIKE_STATE_LIKED") toolbar.at("likeCountLiked").str ?: toolbar.at("likeCountNotliked").str else toolbar.at("likeCountNotliked").str)?.takeIf { it.isNotBlank() && it != "0" },
             replyCountText = toolbar.at("replyCount").str?.takeIf { it.isNotBlank() && it != "0" },
@@ -120,7 +123,7 @@ object CommentsParser {
         )
     }
 
-    private fun parseLegacy(renderer: JsonElement, replyToken: String?): Comment? {
+    private fun parseLegacy(renderer: JsonElement, replyToken: String?, emojis: Map<String, String>): Comment? {
         val id = renderer.at("commentId").str ?: return null
         return Comment(
             id = id,
@@ -129,6 +132,7 @@ object CommentsParser {
             authorAvatar = ItemParsers.thumbs(renderer.at("authorThumbnail")).lastOrNull()?.url,
             text = renderer.at("contentText").textOf().orEmpty(),
             links = renderer.at("contentText").textLinks(),
+            emojis = renderer.at("contentText").textEmojis(emojis),
             publishedText = renderer.at("publishedTimeText").textOf(),
             likeCountText = renderer.at("voteCount").textOf(),
             replyCountText = null,

@@ -89,12 +89,15 @@ class ChannelDetailViewModel @Inject constructor(
     fun load() {
         job?.cancel()
         job = viewModelScope.launch {
-            runCatching { provider.channel(actions.publicCall(), channelId) }
-                .onSuccess { d ->
-                    mutable.update { it.copy(detail = withAbout(d), subscribed = d.subscribed, notifyLevel = d.notify?.current, error = null) }
-                    rememberSubscription(d)
-                }
-                .onFailure { e -> mutable.update { it.copy(error = e) } }
+            try {
+                val d = provider.channel(actions.publicCall(), channelId)
+                mutable.update { it.copy(detail = withAbout(d), subscribed = d.subscribed, notifyLevel = d.notify?.current, error = null) }
+                rememberSubscription(d)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                mutable.update { it.copy(error = e) }
+            }
         }
     }
 

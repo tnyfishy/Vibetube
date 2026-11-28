@@ -37,6 +37,9 @@ import vibe.tube.ui.VIcon
 import vibe.tube.ui.theme.Spacing
 import kotlin.math.roundToInt
 
+/** Modal windows need a host inside their own window to display the app's notices. */
+val LocalAppSnackbar = androidx.compose.runtime.staticCompositionLocalOf<SnackbarHostState?> { null }
+
 data class IconSnackbarVisuals(
     override val message: String,
     val icon: Int,

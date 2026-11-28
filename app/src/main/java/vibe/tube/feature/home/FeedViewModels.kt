@@ -20,6 +20,7 @@ import vibe.tube.data.repo.FeedRepository
 import vibe.tube.data.settings.SettingsRepository
 import vibe.tube.feature.nav.ChannelRoute
 import vibe.tube.feature.nav.PlaylistRoute
+import vibe.tube.feature.library.toVideoItem
 import javax.inject.Inject
 
 abstract class FeedViewModel(settings: SettingsRepository, session: SessionManager) : ViewModel() {
@@ -61,17 +62,19 @@ enum class HomeTopic(val query: String?, val playlists: Boolean = false, val des
 @HiltViewModel
 class HomeViewModel @Inject constructor(
     private val feeds: FeedRepository,
-    settings: SettingsRepository,
+    private val settings: SettingsRepository,
     session: SessionManager,
     val events: vibe.tube.feature.common.UiEvents,
     history: vibe.tube.data.repo.LocalHistoryRepository,
     private val provider: vibe.tube.youtube.YouTubeProvider,
+    private val youtubeResume: vibe.tube.data.repo.YouTubeResume,
 ) : FeedViewModel(settings, session) {
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val historyMetadata = kotlinx.coroutines.flow.MutableStateFlow<Map<String, vibe.tube.youtube.model.ChannelRef>>(emptyMap())
     private val historyRequested = mutableSetOf<String>()
     private val historySlots = kotlinx.coroutines.sync.Semaphore(2)
-    val unfinished = kotlinx.coroutines.flow.combine(
+    private val localUnfinished = kotlinx.coroutines.flow.combine(
         session.context.flatMapLatest { history.recentPlayback(it?.scopeKey ?: FeedController.GUEST_SCOPE) }.map { recentUnfinished(it) },
         historyMetadata,
     ) { entries, metadata ->
@@ -86,16 +89,25 @@ class HomeViewModel @Inject constructor(
                 finally { historySlots.release() }
             }
             metadata[entry.videoId]?.let { entry.copy(channelId = it.id, channelAvatar = it.avatar) } ?: entry
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        }.map { it.toVideoItem() }
+    }
+
+    /** Continue watching: signed in, the account's own unfinished videos from YouTube; signed out, this device's. */
+    val unfinished: StateFlow<List<vibe.tube.youtube.model.VideoItem>> = kotlinx.coroutines.flow.combine(
+        session.authState, youtubeResume.unfinished, localUnfinished,
+    ) { auth, remote, local -> if (auth is AuthState.Verified) remote else local }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Reads the account's history again when it is more than a minute old. */
+    fun refreshContinueWatching() = youtubeResume.refresh()
     private val home = feeds.home(viewModelScope)
     val selectedFeed = kotlinx.coroutines.flow.MutableStateFlow(home)
     val topic = kotlinx.coroutines.flow.MutableStateFlow(HomeTopic.All)
     val homeChips: kotlinx.coroutines.flow.StateFlow<List<vibe.tube.youtube.model.HomeChip>> = home.state
-        .map { emptyList<vibe.tube.youtube.model.HomeChip>() }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .map { it.chips }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val selectedChip = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     fun selectChip(chip: vibe.tube.youtube.model.HomeChip) {
-        if (selectedChip.value == chip.key) return
+        if (selectedChip.value == chip.key) { select(HomeTopic.All); return }
         topicJob?.cancel()
         selectedChip.value = chip.key
         val job = kotlinx.coroutines.SupervisorJob(viewModelScope.coroutineContext[kotlinx.coroutines.Job])
@@ -121,8 +133,10 @@ class HomeViewModel @Inject constructor(
         val scope = kotlinx.coroutines.CoroutineScope(viewModelScope.coroutineContext + job)
         scope.launch {
             kotlinx.coroutines.delay(180)
-            selectedFeed.value = value.destination?.let { feeds.explore(it, scope) }
-                ?: feeds.topic(value.query!!, value.playlists, value == HomeTopic.Live, scope)
+            val topicFeed = value.destination?.let { feeds.explore(it, scope) }
+                ?: value.query?.let { feeds.topic(it, value.playlists, value == HomeTopic.Live, scope) }
+                ?: home
+            selectedFeed.value = topicFeed
         }
     }
 }

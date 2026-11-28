@@ -38,7 +38,13 @@ class AppViewModel @Inject constructor(
     private val downloads: vibe.tube.download.DownloadManager,
     private val history: vibe.tube.data.repo.LocalHistoryRepository,
     val commentTranslator: vibe.tube.data.translate.CommentTranslator,
+    summaries: vibe.tube.data.ai.VideoSummaryRepository,
 ) : ViewModel() {
+
+    init {
+        playerController.captionAi = summaries::translateCaptions
+        playerController.captionAiReady = { summaries.keyConfigured.value }
+    }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class, kotlinx.coroutines.FlowPreview::class)
     val watchProgress: StateFlow<Map<String, Int>> = session.context
@@ -101,10 +107,44 @@ class AppViewModel @Inject constructor(
     suspend fun downloadOptions(videoId: String): Result<vibe.tube.download.DownloadPlanner.Options> =
         runCatching { downloads.loadOptions(videoId) }
 
+    fun likePost(post: vibe.tube.youtube.model.PostItem, like: Boolean, onResult: (Boolean) -> Unit) {
+        if (session.authState.value !is vibe.tube.account.AuthState.Verified) {
+            events.post(R.string.msg_login_required)
+            onResult(false)
+            return
+        }
+        val token = if (like) post.likeAction else post.unlikeAction
+        if (token == null) {
+            events.post(R.string.msg_action_not_reflected)
+            onResult(false)
+            return
+        }
+        viewModelScope.launch {
+            runCatching { actions.performCommentAction(vibe.tube.youtube.model.CommentAction(token)) }
+                .onSuccess { onResult(true) }
+                .onFailure { e -> if (e is kotlinx.coroutines.CancellationException) throw e; events.postError(e); onResult(false) }
+        }
+    }
+
     fun watchLater(video: VideoItem) {
         viewModelScope.launch {
             runCatching { actions.addToPlaylist("WL", video.id) }
-                .onSuccess { events.post(R.string.msg_added_to_watch_later) }
+                .onSuccess {
+                    events.post(
+                        vibe.tube.feature.common.UiMessage(
+                            resId = R.string.msg_added_to_watch_later,
+                            actionResId = R.string.action_undo,
+                        ) { undoWatchLater(video.id) },
+                    )
+                }
+                .onFailure(events::postError)
+        }
+    }
+
+    private fun undoWatchLater(videoId: String) {
+        viewModelScope.launch {
+            runCatching { actions.removeFromPlaylist("WL", videoId, null) }
+                .onSuccess { events.post(R.string.msg_removed_from_watch_later) }
                 .onFailure(events::postError)
         }
     }

@@ -79,23 +79,46 @@ data class InnerTubeResponse(
     val visitorData: String?,
 )
 
+interface VisitorStore {
+    fun read(): String?
+    fun write(value: String?)
+}
+
 class InnerTubeClient(
     private val http: OkHttpClient,
     private val json: Json,
     private val clock: Clock = Clock.System,
     private val config: InnerTubeConfig = InnerTubeConfig(),
+    private val visitorStore: VisitorStore? = null,
 ) {
     private val guestClient: OkHttpClient = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
     private val accountClients = ConcurrentHashMap<SessionCookieJar, OkHttpClient>()
 
     @Volatile
-    private var guestVisitorData: String? = null
+    private var guestVisitorData: String? = visitorStore?.read()?.takeIf { it.isNotBlank() }
 
     val clientConfig: InnerTubeConfig get() = config
+
+    fun currentGuestVisitor(): String? = guestVisitorData
 
     /** Drops the guest visitor identity so the next request is issued a new one. */
     fun resetGuestVisitor() {
         guestVisitorData = null
+        visitorStore?.write(null)
+    }
+
+    suspend fun ensureGuestVisitor(locale: ContentLocale): String? {
+        guestVisitorData?.let { return it }
+        val minted = try {
+            post("visitor_id", JsonObject(emptyMap()), locale, null, skipLoggedOutCheck = true, withoutVisitor = true).visitorData
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }?.takeIf { it.isNotBlank() } ?: return null
+        guestVisitorData = minted
+        visitorStore?.write(minted)
+        return minted
     }
 
     suspend fun post(
@@ -110,13 +133,14 @@ class InnerTubeClient(
         withoutVisitor: Boolean = false,
     ): InnerTubeResponse {
         val visitor = if (withoutVisitor) null else visitorOverride ?: auth?.visitorData ?: guestVisitorData
+        val persistVisitor = auth == null && visitorOverride == null && !withoutVisitor
         val payload = withContext(Dispatchers.Default) { buildBody(body, locale, auth, profile, visitor) }
         var attempt = 0
         var lastError: Throwable? = null
         while (attempt < config.maxAttempts) {
             attempt++
             try {
-                return execute(endpoint, payload, locale, auth, skipLoggedOutCheck, profile, query, visitor)
+                return execute(endpoint, payload, locale, auth, skipLoggedOutCheck, profile, query, visitor, persistVisitor)
             } catch (e: AppError.Network) {
                 lastError = e
                 val retriable = e.httpCode == null || e.httpCode == 429 || e.httpCode >= 500
@@ -191,6 +215,7 @@ class InnerTubeClient(
         profile: ClientProfile?,
         query: Map<String, String>,
         visitor: String?,
+        persistVisitor: Boolean,
     ): InnerTubeResponse {
         val url = (profile?.baseUrl?.toHttpUrl() ?: config.baseUrl).newBuilder()
             .addPathSegments("youtubei/v1/$endpoint")
@@ -214,7 +239,7 @@ class InnerTubeClient(
         }
         val client: OkHttpClient
         if (auth != null) {
-            val header = SapisidAuth.authorization(auth.jar, clock.nowMillis() / 1000)
+            val header = SapisidAuth.authorization(auth.jar, clock.nowMillis() / 1000, profile?.extraHeaders?.get("Origin") ?: SapisidAuth.ORIGIN)
             if (header != null) {
                 builder.header("Authorization", header)
                 builder.header("X-Goog-AuthUser", "0")
@@ -250,7 +275,10 @@ class InnerTubeClient(
         }
         val loggedOut = AccountParser.isLoggedOut(root)
         val responseVisitor = AccountParser.visitorData(root)
-        if (auth == null && responseVisitor != null) guestVisitorData = responseVisitor
+        if (auth == null && persistVisitor && responseVisitor != null && responseVisitor != guestVisitorData) {
+            guestVisitorData = responseVisitor
+            visitorStore?.write(responseVisitor)
+        }
         if (auth != null && !skipLoggedOutCheck && loggedOut == true) throw AppError.SessionExpired(auth.accountId)
         return InnerTubeResponse(root, raw.first, loggedOut, responseVisitor)
     }

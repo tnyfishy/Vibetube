@@ -82,7 +82,13 @@ internal const val MINI_WIDTH_FRACTION = 0.53f
 private val MORPH_SPEC = spring<Float>(dampingRatio = 1f, stiffness = 309f, visibilityThreshold = 0.0004f)
 
 private val DOCK_SPEC = spring<Float>(dampingRatio = 0.88f, stiffness = 260f, visibilityThreshold = 0.0004f)
+private val MINI_SHADOW = 6.dp
+private val MiniShadowColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.22f)
+
 private val DOCK_SPEC_CALM = spring<Float>(dampingRatio = 1f, stiffness = 300f, visibilityThreshold = 0.0004f)
+
+/** A pulled surface let go short of its threshold: a critically damped spring in pixels, fed the finger's speed. */
+private val RELEASE_SPEC = spring<Float>(dampingRatio = 1f, stiffness = 500f, visibilityThreshold = 0.5f)
 
 private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
@@ -106,11 +112,11 @@ internal fun MorphPlayer(
     contentBottom: () -> Int,
     miniAway: Boolean,
     modifier: Modifier = Modifier,
+    stateHolder: androidx.compose.runtime.State<PlayerUiState> = controller.state.collectAsStateWithLifecycle(),
 ) {
     val ui by watch.state.collectAsStateWithLifecycle()
     val auth by watch.authState.collectAsStateWithLifecycle()
     val captionCues by controller.captionCues.collectAsStateWithLifecycle()
-    val stateHolder = controller.state.collectAsStateWithLifecycle()
     val visible by remember { derivedStateOf { stateHolder.value.visible } }
     val expanded by remember { derivedStateOf { stateHolder.value.expanded } }
     val isPlaying by remember { derivedStateOf { stateHolder.value.isPlaying } }
@@ -120,6 +126,7 @@ internal fun MorphPlayer(
     val videoAspect by remember { derivedStateOf { stateHolder.value.videoAspect.coerceIn(1.2f, 2.4f) } }
     val detailState by remember { derivedStateOf { stateHolder.value.copy(positionMs = 0, bufferedMs = 0) } }
     var options by remember { mutableStateOf(false) }
+    var speedFirst by remember { mutableStateOf(false) }
     var chaptersOpen by remember { mutableStateOf(false) }
     
     val knownDuration by remember { derivedStateOf { stateHolder.value.durationMs.takeIf { it > 0 } ?: 0L } }
@@ -132,7 +139,12 @@ internal fun MorphPlayer(
     val density = LocalDensity.current
     val reducedMotion = vibe.tube.ui.theme.LocalReducedMotion.current
 
-    val progress = remember { Animatable(if (visible && expanded) 1f else 0f).apply { updateBounds(0f, 1f) } }
+    val launchSeq = vibe.tube.ui.components.PlayerLaunch.seq
+    val launch = remember(launchSeq, visible) { if (visible) vibe.tube.ui.components.PlayerLaunch.take() else null }
+    val launchRect = launch?.rect
+
+    // A session born already expanded with a launch origin must open from the origin, not from full size.
+    val progress = remember { Animatable(if (visible && expanded && launchRect == null) 1f else 0f).apply { updateBounds(0f, 1f) } }
     val dismiss = remember { Animatable(0f) }
     val closeP = remember { Animatable(0f) }
     val fsOffset = remember { Animatable(0f) }
@@ -154,10 +166,6 @@ internal fun MorphPlayer(
         animationSpec = tween(360, easing = androidx.compose.animation.core.FastOutSlowInEasing),
         label = "miniAway",
     )
-    val launchSeq = vibe.tube.ui.components.PlayerLaunch.seq
-
-    val launch = remember(launchSeq, visible) { if (visible) vibe.tube.ui.components.PlayerLaunch.take() else null }
-    val launchRect = launch?.rect
     val originMix = remember(launchSeq, visible) { Animatable(if (launchRect != null) 1f else 0f) }
     var wasVisible by remember { mutableStateOf(false) }
     var handledLaunchSeq by remember { mutableIntStateOf(-1) }
@@ -377,7 +385,8 @@ internal fun MorphPlayer(
                         if (dismiss.value > threshold || velocity > dismissFlingPx) {
                             fadeOutAndDismiss()
                         } else {
-                            dismiss.animateTo(0f, tween(220, easing = vibe.tube.ui.components.EmphasizedDecelerate))
+                            // Springs back carrying the release speed, so letting go never stops dead first.
+                            dismiss.animateTo(0f, RELEASE_SPEC, initialVelocity = velocity)
                         }
                     } else {
                         if (fsOffset.value < 0f && velocity > flingPx) fsOffset.snapTo(0f)
@@ -386,7 +395,7 @@ internal fun MorphPlayer(
                                 fullscreenToggledAt = System.currentTimeMillis()
                                 controller.setFullscreen(true)
                             } else {
-                                fsOffset.animateTo(0f, tween(220, easing = vibe.tube.ui.components.EmphasizedDecelerate))
+                                fsOffset.animateTo(0f, RELEASE_SPEC, initialVelocity = velocity)
                             }
                             return@launch
                         }
@@ -443,7 +452,8 @@ internal fun MorphPlayer(
                         layout(placeable.width, placeable.height) { if (pageVisible) placeable.place(0, 0) }
                     }
                     .graphicsLayer {
-                        alpha = ((p() - 0.1f) / 0.45f).coerceIn(0f, 1f)
+                        val a = ((p() - 0.15f) / 0.7f).coerceIn(0f, 1f)
+                        alpha = a * a * (3f - 2f * a)
                         scaleX = 1f; scaleY = 1f
                         translationY = (1f - progress.value.coerceIn(0f, 1f)) * hPx * 0.16f
                         compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
@@ -469,7 +479,7 @@ internal fun MorphPlayer(
                     ) {
                         Spacer(Modifier.height(with(density) { (topInsetPx + videoH).toDp() }))
                         SheetUnderVideo(Modifier.weight(1f), stripAlpha = { ((p() - 0.975f) / 0.025f).coerceIn(0f, 1f) }) {
-                            Details(ui, detailState, controller, watch, auth, onLogin, includeTabs = true, modifier = Modifier.fillMaxSize())
+                            Details(ui, detailState, player, controller, watch, auth, onLogin, includeTabs = true, modifier = Modifier.fillMaxSize())
                         }
                     }
                 }
@@ -493,6 +503,10 @@ internal fun MorphPlayer(
                         translationY = ty
                         shape = RoundedCornerShape(CornerSize(corner / sc))
                         clip = true
+                        // A faint shadow lifts the mini player off the feed; it fades away as the player opens.
+                        shadowElevation = MINI_SHADOW.toPx() * (1f - p())
+                        ambientShadowColor = MiniShadowColor
+                        spotShadowColor = MiniShadowColor
                         val upwardTravel = -fsOffset.value
                         val renderedScale = fullscreenEntryScale(sc, p(), upwardTravel)
                         scaleX = renderedScale; scaleY = renderedScale
@@ -503,11 +517,13 @@ internal fun MorphPlayer(
                 VideoSurface(
                     player = player,
                     state = surfaceState,
+                    channelHandle = ui.info?.takeIf { it.videoId == surfaceState.current?.id }?.channel?.handle,
                     showControls = controlsOn,
                     onCollapse = controller::collapse,
                     onToggleFullscreen = { controller.setFullscreen(!stateHolder.value.fullscreen) },
-                    onOptions = { options = true },
+                    onOptions = { speedFirst = false; options = true },
                     onSelectQuality = controller::selectQuality,
+                    onSpeedOptions = { speedFirst = true; options = true },
                     onPip = onEnterPip,
                     onTogglePlay = controller::togglePlay,
                     onNext = controller::next,
@@ -790,7 +806,7 @@ internal fun MorphPlayer(
                 }
             }
         }
-        if (options) OptionsHost(stateHolder, controller) { options = false }
+        if (options) OptionsHost(stateHolder, controller, speedFirst) { options = false }
         if (chaptersOpen && activeChapters.isNotEmpty()) {
             ChaptersHost(stateHolder, activeChapters, controller::seekTo, with(density) { (hPx - topInsetPx - videoH).coerceAtLeast(80.dp.toPx()).toDp() }) { chaptersOpen = false }
         }
@@ -798,8 +814,8 @@ internal fun MorphPlayer(
 }
 
 @Composable
-private fun OptionsHost(state: androidx.compose.runtime.State<PlayerUiState>, controller: PlayerController, onDismiss: () -> Unit) {
-    PlayerOptionsSheet(state.value, controller, onDismiss = onDismiss)
+private fun OptionsHost(state: androidx.compose.runtime.State<PlayerUiState>, controller: PlayerController, speedFirst: Boolean, onDismiss: () -> Unit) {
+    PlayerOptionsSheet(state.value, controller, speedFirst = speedFirst, onDismiss = onDismiss)
 }
 
 @Composable

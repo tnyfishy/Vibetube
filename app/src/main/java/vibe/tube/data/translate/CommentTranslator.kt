@@ -13,29 +13,34 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /** A comment put into the reader's language, with the language it was written in. */
-data class Translation(val text: String, val sourceLanguage: String)
+data class Translation(val text: String, val sourceLanguage: String, val isAi: Boolean = false)
 
 /**
- * Translates comments into Vietnamese through Google Translate's public web endpoint, as YouTube's own "Translate to
- * Vietnamese" does. A comment already in Vietnamese is never sent; answers are remembered for the session.
+ * Routes comments to the default translator or opt-in Gemini translation. A comment already in
+ * Vietnamese is never sent; each provider's answers are cached separately for the session.
  */
 @Singleton
 class CommentTranslator @Inject constructor(
     private val http: OkHttpClient,
     private val json: Json,
+    ai: vibe.tube.data.ai.VideoSummaryRepository,
 ) {
-    private val cache = object : LinkedHashMap<String, Translation?>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Translation?>?) = size > CACHE_SIZE
-    }
+    val configurationRevision = ai.configurationRevision
+    /** A Gemini key is saved: with AI on, comments go to Gemini; otherwise to the default translator. */
+    val keyConfigured = ai.keyConfigured
+    // Gemini only translates once AI is on and a key is saved; until then every comment goes to the default translator.
+    private val router = CommentTranslationRouter(kotlinx.coroutines.flow.combine(ai.enabled, ai.keyConfigured) { on, key -> on && key }, ::translateDefault,
+        { text, target -> Translation(ai.translateComment(text, target), "auto", isAi = true) },
+        { configurationRevision.value })
 
     /** Whether [text] is worth sending: something to read that is not plainly Vietnamese already. */
     fun needsTranslation(text: String): Boolean =
         text.any(Char::isLetter) && !looksVietnamese(text)
 
     /** The Vietnamese for [text], or null when it is Vietnamese already or the translation failed. */
-    suspend fun translate(text: String, target: String = TARGET): Translation? {
-        val key = "$target|$text"
-        synchronized(cache) { if (cache.containsKey(key)) return cache[key] }
+    suspend fun translate(text: String, target: String = TARGET): Translation? = router.translate(text, target)
+
+    private suspend fun translateDefault(text: String, target: String): Translation? {
         val result = withContext(Dispatchers.IO) {
             runCatching {
                 val request = Request.Builder()
@@ -46,10 +51,12 @@ class CommentTranslator @Inject constructor(
                     if (!response.isSuccessful) return@runCatching null
                     parse(response.body.string(), target)
                 }
-            }.onFailure { android.util.Log.w("Translate", "comment not translated: ${it.javaClass.simpleName}") }.getOrNull()
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                android.util.Log.w("Translate", "comment not translated: ${it.javaClass.simpleName}")
+            }.getOrNull()
         }
         // A failure is not remembered, so the next look tries again.
-        if (result != null) synchronized(cache) { cache[key] = result.takeIf { it.sourceLanguage != target } }
         return result?.takeIf { it.sourceLanguage != target }
     }
 
@@ -64,7 +71,6 @@ class CommentTranslator @Inject constructor(
 
     private companion object {
         const val TARGET = "vi"
-        const val CACHE_SIZE = 500
 
         /** Letters only Vietnamese writes: đ, and the vowels with a breve, horn or circumflex plus a tone mark. */
         val VIETNAMESE = Regex("[đĐăĂơƠưƯạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]")

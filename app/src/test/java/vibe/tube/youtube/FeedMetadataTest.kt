@@ -20,4 +20,24 @@ class FeedMetadataTest {
         assertEquals("UgParent.reply123", target.commentId)
         assertEquals(target, NotificationTarget.fromUrl(target.toUrl()))
     }
+    @Test fun modernChipViewModelAndShortsShelfAreParsedFromHome() {
+        val page = FeedParser.parse(Json.parseToJsonElement("""{
+            "header":{"chipBarViewModel":{"chips":[
+                {"chipViewModel":{"text":"Tất cả","selected":true,"onTap":{"innertubeCommand":{"browseEndpoint":{"browseId":"FEwhat_to_watch"}}}}},
+                {"chipViewModel":{"text":"Gaming","selected":false,"onTap":{"innertubeCommand":{"continuationCommand":{"token":"chip-tok"}}}}}
+            ]}},
+            "contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"richGridRenderer":{"contents":[
+                {"richSectionRenderer":{"content":{"richShelfRenderer":{"contents":[
+                    {"richItemRenderer":{"content":{"shortsLockupViewModel":{
+                        "onTap":{"innertubeCommand":{"reelWatchEndpoint":{"videoId":"short123456"}}},
+                        "overlayMetadata":{"primaryText":{"content":"Short title"},"secondaryText":{"content":"12 views"}}
+                    }}}}
+                ]}}}}
+            ]}}}}]}}
+        }"""))
+        assertEquals(listOf("Tất cả", "Gaming"), page.chips.map { it.title })
+        assertTrue(page.chips[0].selected)
+        assertEquals("chip-tok", page.chips[1].continuation)
+        assertTrue((page.items.single() as vibe.tube.youtube.model.VideoItem).isShort)
+    }
 }

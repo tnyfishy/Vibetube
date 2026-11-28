@@ -44,4 +44,16 @@ talk<00:00:02.399><c> about</c><00:00:03.000><c> captions</c>
         assertEquals("Hello there", cues.textAt(1_500))
         assertEquals("Second\nline", cues.textAt(4_000))
     }
+
+    @Test
+    fun bilingualCaptionsReturnPrimaryAndSecondaryLines() {
+        val cues = listOf(
+            CaptionCue(1_000L, 3_000L, "Xin chào các bạn", secondaryText = "Hello everyone"),
+            CaptionCue(4_000L, 6_000L, "[Music]", secondaryText = null),
+        )
+        val first = cues.captionAt(2_000L)
+        assertEquals(ActiveCaption("Xin chào các bạn", "Hello everyone"), first)
+        val second = cues.captionAt(5_000L)
+        assertEquals(ActiveCaption("[Music]", null), second)
+    }
 }

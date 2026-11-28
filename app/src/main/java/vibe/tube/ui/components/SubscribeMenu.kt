@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import vibe.tube.R
@@ -37,7 +38,7 @@ fun SubscribeMenu(
     onLevel: (NotifyLevel) -> Unit,
     onUnsubscribe: () -> Unit,
 ) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss, shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss, shape = vibe.tube.ui.theme.VibeShape.menu) {
         NotifyLevel.entries.filter { it in available }.forEach { option ->
             DropdownMenuItem(
                 text = { Text(stringResource(notifyLabel(option))) },
@@ -90,17 +91,39 @@ fun SubscribeButton(
         ) { Text(stringResource(R.string.action_subscribe)) }
         return
     }
+    val chevronRotation by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (menu) 180f else 0f,
+        animationSpec = vibe.tube.ui.theme.VibeMotion.fastSpatial(),
+        label = "subscribeChevron",
+    )
     androidx.compose.foundation.layout.Box(modifier) {
-        androidx.compose.material3.FilledTonalButton(
-            shapes = androidx.compose.material3.ButtonDefaults.shapes(),
-            onClick = { menu = true },
-            enabled = enabled,
-        ) {
-            VIconImage(notifyIcon(notifyLevel), null, Modifier.size(18.dp))
-            androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
-            Text(stringResource(R.string.action_subscribed))
-            VIconImage(VIcon.ArrowDropDown, null, Modifier.size(20.dp))
-        }
+        androidx.compose.material3.SplitButtonLayout(
+            leadingButton = {
+                androidx.compose.material3.SplitButtonDefaults.TonalLeadingButton(
+                    onClick = { menu = true },
+                    enabled = enabled,
+                ) {
+                    VIconImage(notifyIcon(notifyLevel), null, Modifier.size(18.dp))
+                    androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
+                    Text(stringResource(R.string.action_subscribed), maxLines = 1)
+                }
+            },
+            trailingButton = {
+                androidx.compose.material3.SplitButtonDefaults.TonalTrailingButton(
+                    checked = menu,
+                    onCheckedChange = { menu = it },
+                    enabled = enabled,
+                ) {
+                    VIconImage(
+                        VIcon.ArrowDropDown,
+                        stringResource(R.string.action_subscribed),
+                        Modifier
+                            .size(20.dp)
+                            .graphicsLayer { rotationZ = chevronRotation },
+                    )
+                }
+            },
+        )
         SubscribeMenu(
             expanded = menu,
             onDismiss = { menu = false },

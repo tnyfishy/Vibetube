@@ -23,10 +23,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,7 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -180,12 +184,15 @@ fun DownloadsScreen(onBack: () -> Unit, viewModel: DownloadsViewModel = hiltView
     LaunchedEffect(doneCount) { viewModel.reload() }
     val context = LocalContext.current
     var pendingDelete by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<DownloadedFile?>(null) }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0),
         topBar = {
-            TopAppBar(
+            MediumFlexibleTopAppBar(
                 title = { Text(stringResource(R.string.library_downloads)) },
                 navigationIcon = { TooltipIconButton(VIcon.ArrowBack, stringResource(R.string.action_back), onBack) },
+                scrollBehavior = scrollBehavior,
             )
         },
     ) { inner ->
@@ -197,14 +204,14 @@ fun DownloadsScreen(onBack: () -> Unit, viewModel: DownloadsViewModel = hiltView
             LazyColumn(
                 Modifier.fillMaxSize().padding(inner),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(Spacing.gutter),
-                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
             ) {
                 if (active.isNotEmpty()) {
                     item(key = "header:active") {
-                        Text(stringResource(R.string.downloads_in_progress), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = Spacing.xs))
+                        Text(stringResource(R.string.downloads_in_progress), style = MaterialTheme.typography.titleSmallEmphasized, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(vertical = Spacing.xs))
                     }
                 }
-                items(active, key = { "job:${it.id}" }) { job ->
+                items(active, key = { "job:${it.id}" }, contentType = { "download_job" }) { job ->
                     Row(Modifier.fillMaxWidth().padding(vertical = Spacing.xs), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(job.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -229,26 +236,22 @@ fun DownloadsScreen(onBack: () -> Unit, viewModel: DownloadsViewModel = hiltView
                 }
                 if (active.isNotEmpty() && list.isNotEmpty()) {
                     item(key = "header:saved") {
-                        Text(stringResource(R.string.downloads_saved), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = Spacing.md, bottom = Spacing.xs))
+                        Text(stringResource(R.string.downloads_saved), style = MaterialTheme.typography.titleSmallEmphasized, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = Spacing.md, bottom = Spacing.xs))
                     }
                 }
-                items(list, key = { it.uri.toString() }) { file ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { open(context, file) }
-                            .padding(vertical = Spacing.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.lg),
-                    ) {
-                        FileThumbnail(file)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(file.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                items(list.size, key = { list[it].uri.toString() }, contentType = { "saved_download" }) { index ->
+                    val file = list[index]
+                    SegmentedListItem(
+                        onClick = { open(context, file) },
+                        shapes = vibe.tube.ui.components.vibeSegmentedShapes(index = index, count = list.size),
+                        colors = vibe.tube.ui.components.vibeSegmentedColors(),
+                        leadingContent = { FileThumbnail(file) },
+                        supportingContent = {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (file.isShort) {
                                     Text(
                                         stringResource(R.string.badge_short),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        style = MaterialTheme.typography.labelSmallEmphasized,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         modifier = Modifier
                                             .clip(androidx.compose.foundation.shape.CircleShape)
@@ -263,8 +266,12 @@ fun DownloadsScreen(onBack: () -> Unit, viewModel: DownloadsViewModel = hiltView
                                     maxLines = 1,
                                 )
                             }
-                        }
-                        TooltipIconButton(VIcon.Delete, stringResource(R.string.download_delete), { pendingDelete = file })
+                        },
+                        trailingContent = {
+                            TooltipIconButton(VIcon.Delete, stringResource(R.string.download_delete), { pendingDelete = file })
+                        },
+                    ) {
+                        Text(file.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -276,10 +283,10 @@ fun DownloadsScreen(onBack: () -> Unit, viewModel: DownloadsViewModel = hiltView
             title = { Text(stringResource(R.string.download_delete_title)) },
             text = { Text(stringResource(R.string.download_delete_body, file.title)) },
             confirmButton = {
-                androidx.compose.material3.TextButton(onClick = { viewModel.delete(file); pendingDelete = null }) { Text(stringResource(R.string.download_delete)) }
+                androidx.compose.material3.TextButton(onClick = { viewModel.delete(file); pendingDelete = null }, shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.download_delete)) }
             },
             dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { pendingDelete = null }) { Text(stringResource(R.string.action_cancel)) }
+                androidx.compose.material3.TextButton(onClick = { pendingDelete = null }, shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }

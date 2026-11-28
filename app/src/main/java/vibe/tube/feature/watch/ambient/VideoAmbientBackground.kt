@@ -5,9 +5,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -25,6 +27,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
+import androidx.media3.common.Player
+import androidx.media3.common.MediaItem
 
 
 
@@ -47,12 +51,48 @@ fun rememberAmbientFrame(
         playerView.player?.isPlaying == true
     },
 ): AmbientFrameState {
-    var state by remember { mutableStateOf(AmbientFrameState()) }
+    val player = playerView.player
+    var revision by remember(player) { mutableIntStateOf(0) }
+    var rendered by remember(player) { mutableStateOf(player?.playbackState == Player.STATE_READY) }
+    var state by remember(player, active, revision) { mutableStateOf(AmbientFrameState()) }
     val currentIsPlayingProvider by rememberUpdatedState(isPlayingProvider)
     val lifecycleOwner = LocalLifecycleOwner.current
+    // The running pipeline, so a seek can ask it for a fresh frame instead of restarting it from black.
+    val pipelineRef = remember(player) { arrayOfNulls<AmbientPipeline>(1) }
 
-    LaunchedEffect(active, playerView, lifecycleOwner) {
-        if (!active) {
+    DisposableEffect(player, active) {
+        val listener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                rendered = false
+                revision++
+            }
+
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                // Seeking (scrubbing fires this many times) keeps the glow on screen and lets it blend to the new
+                // frame; restarting the pipeline here dropped it to black on every seek, which made it flicker.
+                pipelineRef[0]?.refreshRequested = true
+            }
+
+            override fun onRenderedFirstFrame() {
+                // ExoPlayer reports a first frame again after every seek; only the video's very first one starts the
+                // pipeline, later ones just ask it for a fresh frame.
+                if (rendered) {
+                    pipelineRef[0]?.refreshRequested = true
+                    return
+                }
+                rendered = true
+                revision++
+            }
+        }
+        if (active) {
+            rendered = player?.playbackState == Player.STATE_READY
+            player?.addListener(listener)
+        }
+        onDispose { player?.removeListener(listener) }
+    }
+
+    LaunchedEffect(active, playerView, player, lifecycleOwner, revision, rendered) {
+        if (!active || !rendered) {
             state = AmbientFrameState()
             return@LaunchedEffect
         }
@@ -61,6 +101,7 @@ fun rememberAmbientFrame(
 
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val pipeline = AmbientPipeline()
+            pipelineRef[0] = pipeline
 
 
             coroutineScope {
@@ -77,7 +118,7 @@ fun rememberAmbientFrame(
     return state
 }
 
-private const val AMBIENT_EDGE_ALPHA = 0.82f
+private const val AMBIENT_EDGE_ALPHA = 0.58f
 private const val AMBIENT_EDGE_KNEE = 0.30f
 
 @Composable

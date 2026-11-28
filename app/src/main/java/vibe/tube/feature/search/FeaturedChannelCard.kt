@@ -59,8 +59,9 @@ internal fun FeaturedChannelCard(
                             onClick = { menu = true },
                             enabled = !busy,
                             modifier = Modifier.fillMaxSize(),
+                            shapes = androidx.compose.material3.ButtonDefaults.shapes(),
                         ) {
-                            VIconImage(notifyIcon(subscription?.notifyLevel), null, Modifier.size(20.dp))
+                            VIconImage(notifyIcon(subscription.notifyLevel), null, Modifier.size(20.dp))
                             Spacer(Modifier.size(6.dp))
                             Text(stringResource(R.string.action_subscribed), style = MaterialTheme.typography.titleSmall)
                             VIconImage(vibe.tube.ui.VIcon.ArrowDropDown, null, Modifier.size(22.dp))
@@ -68,13 +69,13 @@ internal fun FeaturedChannelCard(
                         SubscribeMenu(
                             expanded = menu,
                             onDismiss = { menu = false },
-                            available = subscription?.notifyParams?.keys.orEmpty(),
-                            level = subscription?.notifyLevel,
+                            available = subscription.notifyParams.keys,
+                            level = subscription.notifyLevel,
                             onLevel = onNotify,
                             onUnsubscribe = onSubscribe,
                         )
                     } else {
-                        Button(onClick = onSubscribe, enabled = !busy && subscription != null, modifier = Modifier.fillMaxSize()) {
+                        Button(onClick = onSubscribe, enabled = !busy && subscription != null, modifier = Modifier.fillMaxSize(), shapes = androidx.compose.material3.ButtonDefaults.shapes()) {
                             Text(stringResource(R.string.action_subscribe), style = MaterialTheme.typography.titleSmall)
                         }
                     }
@@ -84,12 +85,13 @@ internal fun FeaturedChannelCard(
                     colors = ButtonDefaults.outlinedButtonColors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
                     onClick = { actions.openChannel(channel.id) },
                     modifier = buttonModifier,
+                    shapes = androidx.compose.material3.ButtonDefaults.shapes(),
                 ) { Text(stringResource(R.string.open_channel), style = MaterialTheme.typography.titleSmall) }
             }
             if (videos.isNotEmpty()) {
                 Text(stringResource(R.string.latest_from_channel, channel.name), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(horizontal = 16.dp))
                 LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(videos, key = { it.id }) { video ->
+                    items(videos, key = { it.id }, contentType = { "featured_video" }) { video ->
                         Column(Modifier.width(280.dp)) { VideoCard(video, videos, actions = actions, separateMetadata = true) }
                     }
                 }

@@ -31,13 +31,7 @@ class SettingsRepository(
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         store.edit { prefs ->
             val old = prefs.toSettings()
-            val changed = transform(old)
-            val next = when {
-                changed.privateMode && !old.privateMode -> changed.copy(saveLocalHistory = false)
-                changed.saveLocalHistory && !old.saveLocalHistory -> changed.copy(privateMode = false)
-                changed.privateMode -> changed.copy(saveLocalHistory = false)
-                else -> changed
-            }
+            val next = transform(old)
             prefs.write(next)
             context?.let { writeBootMirror(it, next) }
         }
@@ -77,6 +71,9 @@ class SettingsRepository(
             navFloating = this[NAV_FLOATING] ?: d.navFloating,
             navBlur = this[NAV_BLUR] ?: d.navBlur,
             backgroundPlayback = this[BACKGROUND] ?: d.backgroundPlayback,
+            listenOnly = this[LISTEN_ONLY] ?: d.listenOnly,
+            captionAi = this[CAPTION_AI] ?: d.captionAi,
+            captionBilingual = this[CAPTION_BILINGUAL] ?: d.captionBilingual,
             seekSeconds = this[SEEK_SECONDS] ?: d.seekSeconds,
             pictureInPicture = this[PIP] ?: d.pictureInPicture,
             subtitlesEnabled = this[SUBS] ?: d.subtitlesEnabled,
@@ -84,9 +81,10 @@ class SettingsRepository(
             subtitleSize = this[SUB_SIZE] ?: d.subtitleSize,
             subtitleColor = enumOr(this[SUB_COLOR], d.subtitleColor),
             subtitleBackground = enumOr(this[SUB_BG], d.subtitleBackground),
-            saveLocalHistory = (this[LOCAL_HISTORY] ?: d.saveLocalHistory) && !(this[PRIVATE] ?: d.privateMode),
-            privateMode = this[PRIVATE] ?: d.privateMode,
+            // The retired private mode only ever meant "no history": anyone who had it on keeps history off.
+            saveLocalHistory = (this[LOCAL_HISTORY] ?: d.saveLocalHistory) && this[PRIVATE] != true,
             hideShorts = this[HIDE_SHORTS] ?: d.hideShorts,
+            aiEnabled = this[AI_ENABLED] ?: d.aiEnabled,
             notifyNewVideos = this[NOTIFY_NEW_VIDEOS] ?: d.notifyNewVideos,
             downloadDir = this[DOWNLOAD_DIR] ?: d.downloadDir,
             hiddenChannels = this[HIDDEN_CHANNELS] ?: d.hiddenChannels,
@@ -126,6 +124,9 @@ class SettingsRepository(
         this[NAV_FLOATING] = s.navFloating
         this[NAV_BLUR] = s.navBlur
         this[BACKGROUND] = s.backgroundPlayback
+        this[LISTEN_ONLY] = s.listenOnly
+        this[CAPTION_AI] = s.captionAi
+        this[CAPTION_BILINGUAL] = s.captionBilingual
         this[SEEK_SECONDS] = s.seekSeconds
         this[PIP] = s.pictureInPicture
         this[SUBS] = s.subtitlesEnabled
@@ -134,8 +135,9 @@ class SettingsRepository(
         this[SUB_COLOR] = s.subtitleColor.name
         this[SUB_BG] = s.subtitleBackground.name
         this[LOCAL_HISTORY] = s.saveLocalHistory
-        this[PRIVATE] = s.privateMode
+        remove(PRIVATE)
         this[HIDE_SHORTS] = s.hideShorts
+        this[AI_ENABLED] = s.aiEnabled
         this[NOTIFY_NEW_VIDEOS] = s.notifyNewVideos
         this[DOWNLOAD_DIR] = s.downloadDir
         this[HIDDEN_CHANNELS] = s.hiddenChannels
@@ -145,6 +147,7 @@ class SettingsRepository(
         name?.let { n -> enumValues<E>().firstOrNull { it.name == n } } ?: default
 
     companion object {
+        private val AI_ENABLED = booleanPreferencesKey("ai_enabled")
         private val THEME = stringPreferencesKey("theme_mode")
         private val DYNAMIC = booleanPreferencesKey("dynamic_color")
         private val PALETTE = stringPreferencesKey("palette")
@@ -174,8 +177,12 @@ class SettingsRepository(
         private val NAV_HEIGHT = intPreferencesKey("nav_bar_height")
         private val NAV_ICON = intPreferencesKey("nav_icon_size")
         private val NAV_FLOATING = booleanPreferencesKey("nav_floating")
-        private val NAV_BLUR = booleanPreferencesKey("nav_blur")
+        // A new key, so the blurred bar becomes the default for installs that had saved the old "off" default.
+        private val NAV_BLUR = booleanPreferencesKey("nav_blur_v2")
         private val BACKGROUND = booleanPreferencesKey("background_playback")
+        private val LISTEN_ONLY = booleanPreferencesKey("listen_only")
+        private val CAPTION_AI = booleanPreferencesKey("caption_ai")
+        private val CAPTION_BILINGUAL = booleanPreferencesKey("caption_bilingual")
         private val SEEK_SECONDS = intPreferencesKey("seek_seconds")
         private val PIP = booleanPreferencesKey("pip")
         private val SUBS = booleanPreferencesKey("subtitles_v2")

@@ -63,7 +63,8 @@ private suspend fun saveAvatar(context: android.content.Context, url: String, on
             val uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("no uri")
             try {
                 connection.inputStream.use { input ->
-                    resolver.openOutputStream(uri)!!.use { out ->
+                    val stream = resolver.openOutputStream(uri) ?: error("no output stream")
+                    stream.use { out ->
                         val buffer = ByteArray(16 * 1024)
                         var read = 0L
                         while (true) {

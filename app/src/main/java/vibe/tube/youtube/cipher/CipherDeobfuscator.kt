@@ -46,6 +46,12 @@ object CipherDeobfuscator {
     @Volatile
     private var refetchedForHash: String? = null
 
+    @Volatile
+    private var quickJsLoadedHash: String? = null
+
+    @Volatile
+    private var quickJsFailedHash: String? = null
+
     /**
      * The player script whose signature and n-function the patterns in [FunctionNameExtractor]
      * could not find, once a fresh copy has been tried. Non-null means YouTube shipped a player
@@ -78,12 +84,42 @@ object CipherDeobfuscator {
         }
     }
 
+    private val nTransformCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 64
+    }
+
+    private suspend fun ensureQuickJsReady(): String? {
+        quickJsLoadedHash?.let { loaded ->
+            if (QuickJsCipherEngine.shared.isReadyForHash(loaded)) return loaded
+        }
+        val knownWebViewHash = currentPlayerHash
+        if (knownWebViewHash != null && quickJsFailedHash == knownWebViewHash) return null
+        val (playerJs, hash) = runCatching { PlayerJsFetcher.getPlayerJs() }.getOrNull() ?: return null
+        if (quickJsFailedHash == hash) return null
+        if (cachedSignatureTimestamp == null) {
+            FunctionNameExtractor.extractSignatureTimestamp(playerJs)?.also { cachedSignatureTimestamp = it }
+        }
+        val loaded = QuickJsCipherEngine.shared.loadScript(playerJs, hash)
+        return if (loaded) {
+            quickJsLoadedHash = hash
+            quickJsFailedHash = null
+            hash
+        } else {
+            quickJsFailedHash = hash
+            null
+        }
+    }
+
     /**
      * [signature] run through the player script's own signature function, or null when the script
      * has none this build can find or the function failed.
      */
     suspend fun deobfuscateSignature(signature: String): String? =
         try {
+            if (ensureQuickJsReady() != null && QuickJsCipherEngine.shared.canDecipherSignature()) {
+                val solved = QuickJsCipherEngine.shared.decipherSignature(signature)?.takeIf { it != signature }
+                if (solved != null) return solved
+            }
             val webView = webViewMutex.withLock { getOrCreateWebView(forceRefresh = false) }
             webView?.takeIf { it.sigFunctionAvailable }?.decipherSignature(signature)?.takeIf { it != signature }
         } catch (e: CancellationException) {
@@ -93,13 +129,51 @@ object CipherDeobfuscator {
             null
         }
 
+    /** Batch-deciphers all unique [signatures] in one QuickJS pass, falling back to WebView once for any remainder. */
+    suspend fun deobfuscateSignatures(signatures: List<String>): Map<String, String> {
+        val unique = signatures.distinct()
+        if (unique.isEmpty()) return emptyMap()
+        return try {
+            val qjsSolved = if (ensureQuickJsReady() != null && QuickJsCipherEngine.shared.canDecipherSignature()) {
+                QuickJsCipherEngine.shared.decipherSignatures(unique)
+            } else emptyMap()
+            val remaining = unique.filter { it !in qjsSolved }
+            if (remaining.isEmpty()) return qjsSolved
+            val webView = webViewMutex.withLock { getOrCreateWebView(forceRefresh = false) }
+            if (webView == null || !webView.sigFunctionAvailable) return qjsSolved
+            val extra = HashMap<String, String>(remaining.size)
+            for (s in remaining) {
+                webView.decipherSignature(s)?.takeIf { it != s }?.let { extra[s] = it }
+            }
+            qjsSolved + extra
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Batch signature decipher failed: ${e.message}")
+            emptyMap()
+        }
+    }
+
+    /** Warms the local QuickJS runtime ahead of the first stream resolve; WebView stays lazy as fallback. */
+    suspend fun warmUp() {
+        try {
+            if (ensureQuickJsReady() != null) return
+            webViewMutex.withLock { getOrCreateWebView(forceRefresh = false) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "warm-up failed: ${e.message}")
+        }
+    }
+
     /** The hash of the player script whose signature timestamp the web `/player` requests carry. */
     suspend fun playerHash(): String? = PlayerJsFetcher.getPlayerJs()?.second
 
     suspend fun transformNParamInUrl(url: String): String {
-        Log.d(TAG, "transformNParamInUrl: url length=${url.length}")
         return try {
             transformNInternal(url)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "N-transform failed, returning original URL: ${e.message}", e)
             url
@@ -107,15 +181,33 @@ object CipherDeobfuscator {
     }
 
     private suspend fun transformNInternal(url: String): String {
-        val nMatch = Regex("[?&]n=([^&]+)").find(url)
-        if (nMatch == null) {
-            Log.d(TAG, "No 'n' parameter found in URL, skipping transform")
-            return url
-        }
+        val nMatch = Regex("[?&]n=([^&]+)").find(url) ?: return url
 
         val nValueEncoded = nMatch.groupValues[1]
         val nValue = Uri.decode(nValueEncoded)
-        Log.d(TAG, "N-param: encoded=$nValueEncoded, decoded=$nValue")
+
+        val knownHash = quickJsLoadedHash ?: currentPlayerHash
+        if (knownHash != null) {
+            synchronized(nTransformCache) { nTransformCache["$knownHash:$nValue"] }?.let { cached ->
+                return replaceNParam(url, cached)
+            }
+        }
+
+        val hash = ensureQuickJsReady()
+        val cacheKey = "${hash ?: currentPlayerHash ?: "wv"}:$nValue"
+        synchronized(nTransformCache) { nTransformCache[cacheKey] }?.let { cached ->
+            return replaceNParam(url, cached)
+        }
+
+        if (hash != null && QuickJsCipherEngine.shared.canTransformN()) {
+            val qjsTransformed = QuickJsCipherEngine.shared.transformN(nValue)
+                ?: QuickJsCipherEngine.shared.transformNUrl(url)
+            if (!qjsTransformed.isNullOrEmpty() && qjsTransformed != nValue) {
+                Log.d(TAG, "QuickJS N-transform: $nValue -> $qjsTransformed")
+                synchronized(nTransformCache) { nTransformCache[cacheKey] = qjsTransformed }
+                return replaceNParam(url, qjsTransformed)
+            }
+        }
 
         val webView =
             webViewMutex.withLock { getOrCreateWebView(forceRefresh = false) } ?: run {
@@ -130,12 +222,18 @@ object CipherDeobfuscator {
 
         val transformedN = webView.transformN(nValue)
         Log.d(TAG, "N-transform: $nValue -> $transformedN")
+        if (transformedN.isNotEmpty() && transformedN != nValue) {
+            synchronized(nTransformCache) { nTransformCache[cacheKey] = transformedN }
+        }
 
-        return url.replaceFirst(
+        return replaceNParam(url, transformedN)
+    }
+
+    private fun replaceNParam(url: String, transformedN: String): String =
+        url.replaceFirst(
             Regex("([?&])n=[^&]+"),
             "$1n=${Uri.encode(transformedN)}",
         )
-    }
 
     private suspend fun getOrCreateWebView(forceRefresh: Boolean): CipherWebView? {
         Log.d(TAG, "getOrCreateWebView: forceRefresh=$forceRefresh, existing=${cipherWebView != null}")
@@ -158,6 +256,8 @@ object CipherDeobfuscator {
         if (forceRefresh || failedHash == null || refetchedForHash == failedHash) return null
         refetchedForHash = failedHash
         Log.w(TAG, "Player JS $failedHash could not be analyzed — dropping the cached copy and refetching once")
+        quickJsLoadedHash = null
+        quickJsFailedHash = null
         PlayerJsFetcher.invalidateCache()
         return buildWebView(forceRefresh = true)
     }

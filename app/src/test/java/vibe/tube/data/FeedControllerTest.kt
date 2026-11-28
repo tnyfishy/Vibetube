@@ -2,6 +2,7 @@ package vibe.tube.data
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -34,6 +35,127 @@ import vibe.tube.youtube.model.Page
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FeedControllerTest {
+    @Test fun unreadableCacheDoesNotCrashOrPreventNetworkLoading() = runTest(StandardTestDispatcher()) {
+        val (env, _, _) = setup()
+        val failingCache = object : vibe.tube.data.repo.FeedCache by env.cache {
+            override suspend fun read(key: String): vibe.tube.data.repo.CachedFeed? = error("cache row unreadable")
+        }
+        val feedEnv = FeedEnvironment(env.manager, MutableStateFlow(ContentLocale("en", "US")),
+            failingCache, Diagnostics(enabled = true), "test", { env.now },
+            processingDispatcher = StandardTestDispatcher(testScheduler))
+        val controller = FeedController(FeedSpec("history", requiresAuth = false, cacheable = true) { _, _ ->
+            Page(listOf(video("loaded")), null)
+        }, feedEnv, appScope())
+        advanceUntilIdle()
+        assertEquals(listOf("loaded"), controller.state.value.items.map { it.id })
+        assertEquals(FeedPhase.Idle, controller.state.value.phase)
+        assertNull(controller.state.value.failure)
+    }
+
+    @Test fun reopeningHistoryReusesItsWindowButRefreshAndExpiryFetchFreshHistory() = runTest(StandardTestDispatcher()) {
+        val provider = HomeProvider()
+        provider.handler = { _, cont ->
+            val page = cont?.toInt() ?: 0
+            Page(listOf(video("v$page")), (page + 1).toString())
+        }
+        val (env, feedEnv, _) = setup(provider)
+        env.manager.loginWithCookies(cookiesFor("alice"))
+        fun history() = FeedController(FeedSpec("history", requiresAuth = true, cacheable = true) { c, t ->
+            provider.home(c, t)
+        }, feedEnv, appScope())
+        val original = history()
+        advanceUntilIdle()
+        original.loadMoreWhile { it.size < 5 }
+        advanceUntilIdle()
+        val reopened = history()
+        advanceUntilIdle()
+        assertEquals((0..4).map { "v$it" }, reopened.state.value.items.map { it.id })
+        assertEquals("5", reopened.state.value.continuation)
+        assertEquals(6, provider.calls.size) // Only the fresh first page was fetched on reopening.
+        val cached = feedEnv.cache.read("${env.manager.currentContext()!!.scopeKey}|en-US|history|")!!
+        assertEquals(listOf("v0"), cached.items.map { it.id })
+        env.now += 300_001
+        val expired = history()
+        advanceUntilIdle()
+        assertEquals(listOf("v0"), expired.state.value.items.map { it.id })
+        reopened.refresh()
+        advanceUntilIdle()
+        assertEquals(listOf("v0"), reopened.state.value.items.map { it.id })
+    }
+
+    @Test fun guestHomePrefersWhatToWatchChipsAndKeepsLowViewShorts() = runTest(StandardTestDispatcher()) {
+        val provider = object : FakeProvider() {
+                    override suspend fun guestHome(call: ProviderCall, continuation: String?): Page<FeedItem> =
+                Page(
+                    items = listOf(video("gh1"), video("gh_short").copy(isShort = true, viewCountText = "42 views")),
+                    continuation = "gh-next",
+                    chips = listOf(vibe.tube.youtube.model.HomeChip("Gaming", "FEwhat_to_watch", "p1", null)),
+                )
+
+            override suspend fun shorts(call: ProviderCall, continuation: String?): Page<FeedItem> =
+                Page(listOf(video("low_short").copy(isShort = true, viewCountText = "12 views")), null)
+        }
+        val (env, _, repo) = TestSessionEnv(provider = provider).let { env ->
+            val feedEnv = FeedEnvironment(env.manager, MutableStateFlow(ContentLocale("en", "US")),
+                env.cache, Diagnostics(enabled = true), provider.name, { env.now },
+                processingDispatcher = StandardTestDispatcher(testScheduler))
+            Triple(env, feedEnv, FeedRepository(provider, feedEnv))
+        }
+        val homeController = repo.home(appScope())
+        val shortsController = repo.shorts(appScope())
+        advanceUntilIdle()
+        assertEquals(listOf("gh1", "gh_short"), homeController.state.value.items.map { it.id })
+        assertEquals(listOf("Gaming"), homeController.state.value.chips.map { it.title })
+        assertEquals(listOf("low_short"), shortsController.state.value.items.map { it.id })
+    }
+
+    @Test fun historySearchBatchesStopAtTheRequestedBoundary() = runTest(StandardTestDispatcher()) {
+        val provider = HomeProvider()
+        provider.handler = { _, cont ->
+            val page = cont?.toInt() ?: 0
+            Page(listOf(video("v$page")), (page + 1).toString())
+        }
+        val (env, _, repo) = setup(provider)
+        env.manager.loginWithCookies(cookiesFor("alice"))
+        val controller = repo.home(appScope())
+        advanceUntilIdle()
+        controller.loadMoreWhile { it.size < 5 }
+        advanceUntilIdle()
+        assertEquals((0..4).map { "v$it" }, controller.state.value.items.map { it.id })
+        assertEquals("5", controller.state.value.continuation)
+        assertEquals(5, provider.calls.size)
+        assertEquals(FeedPhase.Idle, controller.state.value.phase)
+    }
+
+    @Test fun historyBatchesAreBoundedAndKeepSuccessfulPagesWhenLaterPageFails() = runTest(StandardTestDispatcher()) {
+        val provider = HomeProvider()
+        var failAt: Int? = null
+        provider.handler = { _, cont ->
+            val page = cont?.toInt() ?: 0
+            if (page == failAt) error("page failed")
+            Page(listOf(video("v$page")), (page + 1).toString())
+        }
+        val (env, _, repo) = setup(provider)
+        env.manager.loginWithCookies(cookiesFor("alice"))
+        val controller = repo.home(appScope())
+        advanceUntilIdle()
+        controller.loadMoreWhile { true }
+        advanceUntilIdle()
+        assertEquals(9, controller.state.value.items.size)
+        assertEquals("9", controller.state.value.continuation)
+        failAt = 11
+        controller.loadMoreWhile { true }
+        advanceUntilIdle()
+        assertEquals((0..10).map { "v$it" }, controller.state.value.items.map { it.id })
+        assertEquals("11", controller.state.value.continuation)
+        assertTrue(controller.state.value.loadMoreFailed)
+        failAt = null
+        controller.loadMore()
+        advanceUntilIdle()
+        assertEquals("v11", controller.state.value.items.last().id)
+        assertEquals("12", controller.state.value.continuation)
+    }
+
 
     private class HomeProvider : FakeProvider() {
         val calls = mutableListOf<Triple<String?, String?, String?>>()
@@ -61,6 +183,7 @@ class FeedControllerTest {
             Diagnostics(enabled = true),
             provider.name,
             { env.now },
+            processingDispatcher = StandardTestDispatcher(testScheduler),
         )
         return Triple(env, feedEnv, FeedRepository(provider, feedEnv))
     }
@@ -432,5 +555,76 @@ class FeedControllerTest {
         advanceUntilIdle()
         assertEquals(2, provider.calls.size)
         assertEquals(listOf("n2"), controller.state.value.items.map { it.id })
+    }
+
+    @Test
+    fun emptyGuestHomeSkipsRepeatedRemoteProbeWithinTtl() = runTest(StandardTestDispatcher()) {
+        var guestHomeCalls = 0
+        var trendingCalls = 0
+        val provider = object : FakeProvider() {
+            override suspend fun guestHome(call: ProviderCall, continuation: String?): Page<FeedItem> {
+                guestHomeCalls++
+                return Page(emptyList(), null)
+            }
+
+            override suspend fun trending(call: ProviderCall, continuation: String?): Page<FeedItem> {
+                trendingCalls++
+                return Page(listOf(video("t$trendingCalls")), null)
+            }
+        }
+        val env = TestSessionEnv(provider = provider)
+        val feedEnv = FeedEnvironment(
+            env.manager,
+            MutableStateFlow(ContentLocale("en", "US")),
+            env.cache,
+            Diagnostics(enabled = true),
+            provider.name,
+            { env.now },
+            processingDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        val repo = FeedRepository(provider, feedEnv)
+        val controller = repo.home(appScope())
+        advanceUntilIdle()
+        assertEquals(1, guestHomeCalls)
+        assertEquals(1, trendingCalls)
+        assertEquals(listOf("t1"), controller.state.value.items.map { it.id })
+
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(1, guestHomeCalls)
+        assertEquals(2, trendingCalls)
+        assertEquals(listOf("t2"), controller.state.value.items.map { it.id })
+
+        env.now += 16 * 60_000L
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(2, guestHomeCalls)
+        assertEquals(3, trendingCalls)
+    }
+
+    @Test
+    fun concurrentEnsureVerifiedRunsVerifyOnlyOnce() = runTest(StandardTestDispatcher()) {
+        var verifyCalls = 0
+        val gate = CompletableDeferred<Unit>()
+        val provider = object : FakeProvider() {
+            override suspend fun verify(session: vibe.tube.account.AccountSession, locale: ContentLocale): vibe.tube.youtube.VerifyResult {
+                verifyCalls++
+                if (verifyCalls > 1) gate.await()
+                return defaultVerify(session)
+            }
+        }
+        val env = TestSessionEnv(provider = provider)
+        env.manager.loginWithCookies(cookiesFor("alice"))
+        env.manager.restore()
+
+        val first = async { env.manager.ensureVerified() }
+        val second = async { env.manager.ensureVerified() }
+        advanceUntilIdle()
+        assertEquals(2, verifyCalls)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        first.await()
+        second.await()
+        assertEquals(2, verifyCalls)
     }
 }

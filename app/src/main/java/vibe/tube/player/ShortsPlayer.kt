@@ -67,11 +67,15 @@ class ShortsPlayer @Inject constructor(
     private val mainEngine: PlayerEngine,
     private val history: vibe.tube.data.repo.LocalHistoryRepository,
     private val watchHistory: WatchHistorySync,
+    private val seen: vibe.tube.data.repo.SeenShorts,
     okHttp: OkHttpClient,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val builder = MediaSourceBuilder(okHttp, StreamRenewer(resolver, locale = { settings.latest.value.contentLocale() }))
-    init { PlayerCache.openAsync(context) }
+    init {
+        PlayerCache.openAsync(context)
+        CronetSupport.initAsync(context)
+    }
     private val mutable = MutableStateFlow(ShortsPlayState())
     val state: StateFlow<ShortsPlayState> = mutable.asStateFlow()
 
@@ -91,7 +95,7 @@ class ShortsPlayer @Inject constructor(
     private var resumeAfterScrub = false
                                                                                               
     private var userPaused = false
-    private var foreground = false
+    private val playbackGate = ShortsPlaybackGate()
     private var lastScrubSeekAt = 0L
 
     private class Cached(val media: ResolvedMedia, val at: Long)
@@ -133,6 +137,7 @@ class ShortsPlayer @Inject constructor(
             )
             .build()
             .apply {
+                volume = 0f
                 repeatMode = Player.REPEAT_MODE_ONE
                 setSeekParameters(SeekParameters.CLOSEST_SYNC)
                 addListener(listenerFor(slot))
@@ -199,6 +204,11 @@ class ShortsPlayer @Inject constructor(
         pickedState.value = PickedShorts(System.nanoTime(), shorts)
     }
 
+    /** Leaving the Shorts tab ends a pick: coming back shows the tab's own feed. */
+    fun clearPick() {
+        pickedState.value = null
+    }
+
     fun playerFor(videoId: String): ExoPlayer? = slotList?.firstOrNull { it.videoId == videoId }?.player
 
 
@@ -209,7 +219,7 @@ class ShortsPlayer @Inject constructor(
             return
         }
         if (current?.id == video.id && !mutable.value.error && currentSlot?.videoId == video.id) {
-            if (foreground && !userPaused) currentSlot?.player?.playWhenReady = true
+            if (playbackGate.canPlay && !userPaused) currentSlot?.player?.playWhenReady = true
             preloadAll(video, upcoming)
             return
         }
@@ -227,6 +237,7 @@ class ShortsPlayer @Inject constructor(
             old.player.setPlaybackSpeed(1f)
         }
         currentSlot = slot
+        updateVolumes()
         current = video
         markWatchedSoon(video)
         failedClients.clear()
@@ -241,7 +252,7 @@ class ShortsPlayer @Inject constructor(
         mutable.value = ShortsPlayState(videoId = video.id, loading = !alreadyBuffered, ready = alreadyBuffered, aspect = knownAspect)
         if (existing != null) {
             slot.player.seekTo(0)
-            slot.player.playWhenReady = foreground && !userPaused
+            slot.player.playWhenReady = playbackGate.canPlay && !userPaused
             scope.launch {
                 delay(700)
                 val p = slot.player
@@ -257,7 +268,7 @@ class ShortsPlayer @Inject constructor(
 
     private fun preloadAll(video: VideoItem, upcoming: List<VideoItem>) {
         lastUpcoming = upcoming
-        if (!foreground) return
+        if (!playbackGate.canPlay) return
         val all = slots
         val wanted = upcoming.take(preloadCount())
         val wantedIds = wanted.map { it.id }.toSet() + video.id
@@ -276,7 +287,7 @@ class ShortsPlayer @Inject constructor(
         if (!warming.add(video.id)) return
         scope.launch {
             try {
-                mediaFor(video.id)
+                mediaFor(video)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -307,7 +318,7 @@ class ShortsPlayer @Inject constructor(
         slot.player.clearMediaItems()
         slot.job = scope.launch {
             try {
-                val media = mediaFor(video.id)
+                val media = mediaFor(video)
                 ensureActive()
                 if (slot.videoId != video.id) return@launch
                 if (media == null) {
@@ -323,7 +334,7 @@ class ShortsPlayer @Inject constructor(
                 }
                 slot.client = media.clientName
                 slot.player.setMediaSource(builder.build(plan, media, video), startPositionMs)
-                slot.player.playWhenReady = playWhenReady && foreground && !userPaused && slot === currentSlot
+                slot.player.playWhenReady = playWhenReady && playbackGate.canPlay && !userPaused && slot === currentSlot
                 slot.player.prepare()
             } catch (e: CancellationException) {
                 throw e
@@ -335,7 +346,8 @@ class ShortsPlayer @Inject constructor(
         }
     }
 
-    private suspend fun mediaFor(videoId: String): ResolvedMedia? {
+    private suspend fun mediaFor(video: VideoItem): ResolvedMedia? {
+        val videoId = video.id
         val now = System.currentTimeMillis()
         resolved[videoId]?.let { c ->
             
@@ -343,8 +355,8 @@ class ShortsPlayer @Inject constructor(
             if (now - c.at < CACHE_TTL_MS && linksValid && c.media.clientName !in failedClients) return c.media
             resolved.remove(videoId)
         }
-        // Same client ladder, gates and extractor fallback as the main player.
-        return when (val result = resolver.resolve(videoId, settings.latest.value.contentLocale(), null, failedClients.toSet())) {
+        // Same client ladder, gates and extractor fallback as the main player (without SABR).
+        return when (val result = resolver.resolve(videoId, settings.latest.value.contentLocale(), null, failedClients.toSet(), channelId = video.channelId, allowSabr = false)) {
             is ResolveResult.Playable -> result.media.also { resolved[videoId] = Cached(it, System.currentTimeMillis()) }
             is ResolveResult.Blocked -> null
         }
@@ -363,7 +375,8 @@ class ShortsPlayer @Inject constructor(
 
     fun toggle(): Boolean {
         val p = currentSlot?.player ?: return false
-        val play = foreground && !p.playWhenReady
+        val play = playbackGate.canPlay && !p.playWhenReady
+        updateVolumes()
         p.playWhenReady = play
         userPaused = !play
         return play
@@ -402,7 +415,7 @@ class ShortsPlayer @Inject constructor(
             p.seekTo((fraction.coerceIn(0f, 1f) * d).toLong())
         }
         if (final) {
-            if (foreground && !userPaused && resumeAfterScrub) p.playWhenReady = true
+            if (playbackGate.canPlay && !userPaused && resumeAfterScrub) p.playWhenReady = true
             resumeAfterScrub = false
             mutable.update { it.copy(scrubbing = false) }
         }
@@ -426,7 +439,10 @@ class ShortsPlayer @Inject constructor(
         watchJob?.cancel()
         watchJob = scope.launch {
             delay(WATCHED_AFTER_MS)
-            if (current?.id == video.id && foreground) watchHistory.markWatched(video.id, short = true)
+            if (current?.id == video.id && playbackGate.canPlay) {
+                seen.add(video.id)
+                watchHistory.markWatched(video.id, short = true)
+            }
         }
     }
 
@@ -457,10 +473,24 @@ class ShortsPlayer @Inject constructor(
         }
     }
 
+    fun setTabActive(active: Boolean) {
+        playbackGate.tabActive = active
+        if (!active) silence() else updateVolumes()
+    }
+
+    private fun updateVolumes() {
+        slotList?.forEach { it.player.volume = if (playbackGate.canPlay && it === currentSlot) 1f else 0f }
+    }
+
+    private fun silence() {
+        slotList?.forEach { it.player.volume = 0f; it.player.pause() }
+        mutable.update { it.copy(playing = false) }
+    }
+
     fun pause() {
+        playbackGate.resumed = false
+        silence()
         currentSlot?.let(::recordWatched)
-        foreground = false
-        slotList?.forEach { it.player.playWhenReady = false }
         trimJob?.cancel()
         trimJob = scope.launch {
             delay(TRIM_AFTER_MS)
@@ -482,11 +512,12 @@ class ShortsPlayer @Inject constructor(
     }
 
     fun resume() {
-        foreground = true
+        playbackGate.resumed = true
+        updateVolumes()
         trimJob?.cancel()
         val slot = currentSlot ?: return
         current?.let { preloadAll(it, lastUpcoming) }
-        if (!mutable.value.error && current != null && !userPaused) slot.player.playWhenReady = foreground && !userPaused
+        if (!mutable.value.error && current != null && !userPaused) slot.player.playWhenReady = playbackGate.canPlay && !userPaused
     }
 
     private companion object {

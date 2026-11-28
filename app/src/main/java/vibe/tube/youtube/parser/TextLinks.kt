@@ -18,7 +18,7 @@ fun JsonElement?.textLinks(): List<TextLink> {
     val links = mutableListOf<TextLink>()
     var offset = 0
     at("runs").list().forEach { run ->
-        val end = offset + run.at("text").str.orEmpty().length
+        val end = offset + run.emojiRunText().length
         target(run.at("navigationEndpoint"))?.let { if (end > offset) links += TextLink(offset, end, it) }
         offset = end
     }

@@ -10,8 +10,14 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface FeedCacheDao {
-    @Query("SELECT * FROM feed_cache WHERE cacheKey = :key")
-    suspend fun get(key: String): FeedCacheEntity?
+    @Query("SELECT * FROM feed_cache WHERE cacheKey = :key AND length(CAST(payload AS BLOB)) <= :maxBytes")
+    suspend fun get(key: String, maxBytes: Int = 512 * 1024): FeedCacheEntity?
+
+    @Query("DELETE FROM feed_cache WHERE cacheKey = :key")
+    suspend fun deleteKey(key: String)
+
+    @Query("DELETE FROM feed_cache WHERE cacheKey = :key AND length(CAST(payload AS BLOB)) > :maxBytes")
+    suspend fun deleteOversized(key: String, maxBytes: Int)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun put(entity: FeedCacheEntity)

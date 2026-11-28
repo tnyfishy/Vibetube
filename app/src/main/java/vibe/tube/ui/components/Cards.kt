@@ -55,7 +55,12 @@ import vibe.tube.youtube.model.best
 import vibe.tube.youtube.model.bestFor
 
 @Composable
-private fun OverlayBadge(text: String, modifier: Modifier = Modifier, container: Color = MediaOverlayColors.scrim) {
+private fun OverlayBadge(
+    text: String,
+    modifier: Modifier = Modifier,
+    container: Color = MediaOverlayColors.scrim,
+    contentColor: Color = MediaOverlayColors.onScrim,
+) {
     Text(
         text = text,
         modifier = modifier
@@ -63,7 +68,7 @@ private fun OverlayBadge(text: String, modifier: Modifier = Modifier, container:
             .background(container)
             .padding(horizontal = Spacing.xs + 2.dp, vertical = Spacing.xxs),
         style = MaterialTheme.typography.labelMedium,
-        color = MediaOverlayColors.onScrim,
+        color = contentColor,
         maxLines = 1,
     )
 }
@@ -72,12 +77,18 @@ val LocalWatchProgress = androidx.compose.runtime.staticCompositionLocalOf<andro
 
 /** The thumbnail size picked in settings; read when a thumbnail is first composed. */
 object ThumbnailPreference {
-    @Volatile var quality: vibe.tube.data.settings.ThumbnailQuality = vibe.tube.data.settings.ThumbnailQuality.Highest
+    var quality by mutableStateOf(vibe.tube.data.settings.ThumbnailQuality.Highest)
 }
 
-internal fun thumbnailCandidates(video: VideoItem): List<String> {
+internal fun thumbnailCandidates(video: VideoItem, compact: Boolean = false): List<String> {
     val base = "https://i.ytimg.com/vi/${video.id}"
     val always = "$base/hqdefault.jpg"
+    if (compact) {
+        return when (ThumbnailPreference.quality) {
+            vibe.tube.data.settings.ThumbnailQuality.Low -> listOfNotNull("$base/mqdefault.jpg", video.thumbnails.bestFor(320), always)
+            else -> listOfNotNull(if (video.isShort) "$base/sddefault.jpg" else null, video.thumbnails.bestFor(480), always, video.thumbnails.best())
+        }.distinct()
+    }
     return when (ThumbnailPreference.quality) {
         vibe.tube.data.settings.ThumbnailQuality.Highest -> {
             val maxres = if (video.isLive) null else "$base/maxresdefault.jpg"
@@ -95,8 +106,12 @@ private val WatchBarGap = 4.dp
 private val WatchBarInset = 10.dp
 
 @Composable
-fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier, shape: androidx.compose.ui.graphics.Shape? = null) {
+fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier, shape: androidx.compose.ui.graphics.Shape? = null, compact: Boolean = false) {
+    val imageQuality = ThumbnailPreference.quality
     val aspect = if (video.isShort) 9f / 16f else Sizing.THUMBNAIL_ASPECT
+    val urls = remember(video.id, video.thumbnails, video.isShort, video.isLive, imageQuality, compact) {
+        thumbnailCandidates(video, compact = compact)
+    }
     Box(
         modifier = modifier
             .aspectRatio(Sizing.THUMBNAIL_ASPECT)
@@ -105,8 +120,8 @@ fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier, shape: andro
     ) {
         if (video.isShort) {
             val context = androidx.compose.ui.platform.LocalContext.current
-            val ambient = remember(video.id, video.thumbnails) { coil3.request.ImageRequest.Builder(context)
-                .data(thumbnailCandidates(video).firstOrNull()).size(160, 90).allowHardware(false).transformations(ShortsAmbient).build() }
+            val ambient = remember(video.id, urls) { coil3.request.ImageRequest.Builder(context)
+                .data(urls.firstOrNull()).size(160, 90).allowHardware(false).transformations(ShortsAmbient).build() }
             coil3.compose.AsyncImage(
                 model = ambient,
                 contentDescription = null, contentScale = androidx.compose.ui.layout.ContentScale.Crop,
@@ -115,7 +130,7 @@ fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier, shape: andro
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.16f)))
         }
         RemoteImage(
-            urls = remember(video.id, video.isShort, video.isLive) { thumbnailCandidates(video) },
+            urls = urls,
             contentDescription = null,
             modifier = if (video.isShort) {
                 Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(aspect)
@@ -129,32 +144,38 @@ fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier, shape: andro
             video.availability == VideoAvailability.Deleted -> stringResource(R.string.badge_deleted)
             else -> video.durationText
         }
-        val watched = video.watchedPercent ?: LocalWatchProgress.current.value[video.id]
-        val hasBar = watched != null && watched > 0
-        if (badge != null) {
-            OverlayBadge(
-                badge,
-                Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(start = Spacing.sm, end = Spacing.sm, top = Spacing.sm, bottom = if (hasBar) Spacing.sm + WatchBarHeight + WatchBarGap else Spacing.sm),
-                container = if (video.isLive) MaterialTheme.colorScheme.error else MediaOverlayColors.scrim,
-            )
+        val progressState = LocalWatchProgress.current
+        val watched by remember(video.id, video.watchedPercent, progressState) {
+            androidx.compose.runtime.derivedStateOf { video.watchedPercent ?: progressState.value[video.id] }
         }
-        if (video.membersOnly) {
-            OverlayBadge(
-                stringResource(R.string.badge_members),
-                Modifier
-                    .align(Alignment.TopStart)
-                    .padding(Spacing.sm),
-                container = androidx.compose.ui.graphics.Color(0xFF1B7F4B).copy(alpha = 0.92f),
-            )
+        val hasBar = (watched ?: 0) > 0
+        Column(
+            Modifier.align(Alignment.BottomEnd)
+                .padding(start = Spacing.sm, end = Spacing.sm, top = Spacing.sm, bottom = if (hasBar) Spacing.sm + WatchBarHeight + WatchBarGap else Spacing.sm),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (badge != null) {
+                OverlayBadge(
+                    badge,
+                    container = if (video.isLive) MaterialTheme.colorScheme.error else MediaOverlayColors.scrim,
+                    contentColor = if (video.isLive) MaterialTheme.colorScheme.onError else MediaOverlayColors.onScrim,
+                )
+            }
+            if (video.membersOnly) {
+                OverlayBadge(
+                    stringResource(R.string.badge_members),
+                    container = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.94f),
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+            }
         }
-        if (watched != null && watched > 0) {
+        val watchedPct = watched
+        if (watchedPct != null && watchedPct > 0) {
             Box(
                 Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    
                     .padding(start = WatchBarInset, end = WatchBarInset, bottom = WatchBarGap)
                     .height(WatchBarHeight)
                     .clip(androidx.compose.foundation.shape.CircleShape)
@@ -163,7 +184,7 @@ fun VideoThumbnail(video: VideoItem, modifier: Modifier = Modifier, shape: andro
                 Box(
                     Modifier
                         .fillMaxHeight()
-                        .fillMaxWidth((watched / 100f).coerceIn(0.02f, 1f))
+                        .fillMaxWidth((watchedPct / 100f).coerceIn(0.02f, 1f))
                         .background(WordmarkRed),
                 )
             }
@@ -184,7 +205,7 @@ fun VideoMenu(
     var open by menuState
     Box(modifier) {
         TooltipIconButton(VIcon.MoreVert, stringResource(R.string.action_more), { open = true })
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }, shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)) {
+        if (open) DropdownMenu(expanded = true, onDismissRequest = { open = false }, shape = vibe.tube.ui.theme.VibeShape.menu) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.action_save_to_playlist)) },
                 leadingIcon = { VIconImage(VIcon.PlaylistAdd, null) },
@@ -240,6 +261,7 @@ fun VideoCard(
     extraMenu: List<MenuEntry> = emptyList(),
     uniformTitle: Boolean = false,
     separateMetadata: Boolean = false,
+    thumbnailShape: androidx.compose.ui.graphics.Shape? = null,
 ) {
     val queueMode = LocalQueueMode.current
     val description = metaLine(video.title, video.channelName, video.viewCountText, video.publishedText, video.durationText)
@@ -251,6 +273,8 @@ fun VideoCard(
             .fillMaxWidth()
             .bouncyClickable(
                 VibeShape.card,
+                onPressDown = { actions.preload(video) },
+                onPressCancel = { actions.cancelPreload(video.id) },
                 onLongClick = {
                     haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                     menuOpen.value = true
@@ -261,7 +285,7 @@ fun VideoCard(
             }
             .semantics(mergeDescendants = true) { contentDescription = description },
     ) {
-        VideoThumbnail(video, Modifier.fillMaxWidth().onPlaced { thumbBounds.coordinates = it })
+        VideoThumbnail(video, Modifier.fillMaxWidth().onPlaced { thumbBounds.coordinates = it }, shape = thumbnailShape)
         Row(
             Modifier.padding(start = Spacing.xs, top = Spacing.sm, bottom = if (uniformTitle) 0.dp else Spacing.sm),
             horizontalArrangement = Arrangement.spacedBy(Spacing.md),
@@ -314,6 +338,8 @@ fun VideoRow(
             .bouncyClickable(
                 VibeShape.card,
                 enabled = !unavailable,
+                onPressDown = { if (!unavailable) actions.preload(video) },
+                onPressCancel = { actions.cancelPreload(video.id) },
                 onLongClick = {
                     haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                     menuOpen.value = true
@@ -328,7 +354,7 @@ fun VideoRow(
         verticalAlignment = Alignment.Top,
     ) {
         leading?.invoke()
-        VideoThumbnail(video, Modifier.width(Sizing.listThumbnailWidth).onPlaced { thumbBounds.coordinates = it }, thumbnailShape)
+        VideoThumbnail(video, Modifier.width(Sizing.listThumbnailWidth).onPlaced { thumbBounds.coordinates = it }, thumbnailShape, compact = true)
         Column(Modifier.weight(1f)) {
             Text(
                 video.title,
@@ -481,7 +507,7 @@ private fun StackedFrame(peek: androidx.compose.ui.unit.Dp, inset: androidx.comp
     val near = androidx.compose.ui.graphics.lerp(cs.surfaceContainerHighest, cs.primary, 0.30f)
     val far = androidx.compose.ui.graphics.lerp(cs.surfaceContainerHigh, cs.primary, 0.14f)
     val gap = cs.surface
-    val corner = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
+    val corner = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
     Box(modifier) {
         Box(
             Modifier

@@ -85,13 +85,13 @@ fun AboutCard(modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
     var expanded by rememberSaveable { mutableStateOf(false) }
     fun open(url: String) = runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-    val arrow by animateFloatAsState(if (expanded) 180f else 0f, spring(dampingRatio = 0.8f, stiffness = 300f), label = "arrow")
+    val arrow by animateFloatAsState(if (expanded) 180f else 0f, vibe.tube.ui.theme.VibeMotion.fastSpatial(), label = "arrow")
     Surface(
         modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.xs),
-        shape = RoundedCornerShape(28.dp),
-        color = scheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.extraLarge,
+        color = scheme.surfaceContainer,
     ) {
-        Column(Modifier.animateContentSize(spring(dampingRatio = 0.85f, stiffness = 320f))) {
+        Column(Modifier.animateContentSize(vibe.tube.ui.theme.VibeMotion.fastSpatial())) {
             Row(
                 Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(Spacing.lg),
                 verticalAlignment = Alignment.CenterVertically,
@@ -102,18 +102,18 @@ fun AboutCard(modifier: Modifier = Modifier) {
                 ) { androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(R.drawable.author), null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
                 Spacer(Modifier.width(Spacing.md))
                 Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.about_author), style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.about_author), style = MaterialTheme.typography.titleMediumEmphasized)
                 }
                 VIconImage(VIcon.ExpandMore, null, Modifier.size(24.dp).graphicsLayer { rotationZ = arrow }, tint = scheme.onSurfaceVariant)
             }
             if (expanded) {
-                Column(Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg)) {
-                    LinkRow(VIcon.Facebook, stringResource(R.string.about_facebook), "facebook.com/dtrngh", Color(0xFF1877F2)) { open(FACEBOOK_URL) }
-                    Spacer(Modifier.height(Spacing.xs))
-                    LinkRow(VIcon.Telegram, stringResource(R.string.about_telegram), "@tnyfishy", Color(0xFF229ED9)) { open(TELEGRAM_URL) }
-                    LinkRow(VIcon.Github, "GitHub", "github.com/tnyfishy", scheme.onSurface) { open("https://github.com/tnyfishy") }
-                    Spacer(Modifier.height(Spacing.md))
-
+                Column(
+                    Modifier.padding(start = Spacing.md, end = Spacing.md, bottom = Spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(androidx.compose.material3.ListItemDefaults.SegmentedGap),
+                ) {
+                    LinkRow(VIcon.Facebook, stringResource(R.string.about_facebook), "facebook.com/dtrngh", 0, 3) { open(FACEBOOK_URL) }
+                    LinkRow(VIcon.Telegram, stringResource(R.string.about_telegram), "@tnyfishy", 1, 3) { open(TELEGRAM_URL) }
+                    LinkRow(VIcon.Github, "GitHub", "github.com/tnyfishy", 2, 3) { open("https://github.com/tnyfishy") }
                 }
             }
         }
@@ -121,23 +121,19 @@ fun AboutCard(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun LinkRow(initial: Int, title: String, subtitle: String, color: Color, onClick: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = Spacing.xs, vertical = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically,
+private fun LinkRow(initial: Int, title: String, subtitle: String, index: Int, count: Int, onClick: () -> Unit) {
+    androidx.compose.material3.SegmentedListItem(
+        onClick = onClick,
+        shapes = vibe.tube.ui.components.vibeSegmentedShapes(index = index, count = count),
+        colors = vibe.tube.ui.components.vibeSegmentedColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        leadingContent = {
+            Box(Modifier.size(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+                androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(initial), null, Modifier.size(26.dp), colorFilter = if (initial == VIcon.Github) androidx.compose.ui.graphics.ColorFilter.tint(MaterialTheme.colorScheme.onSurface) else null)
+            }
+        },
+        supportingContent = { Text(subtitle) },
+        trailingContent = { VIconImage(VIcon.OpenInNew, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) },
     ) {
-        Box(Modifier.size(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
-            androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(initial), null, Modifier.size(28.dp), colorFilter = if (initial == VIcon.Github) androidx.compose.ui.graphics.ColorFilter.tint(MaterialTheme.colorScheme.onSurface) else null)
-        }
-        Spacer(Modifier.width(Spacing.md))
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        VIconImage(VIcon.OpenInNew, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(title, style = MaterialTheme.typography.bodyLarge)
     }
 }

@@ -3,12 +3,13 @@ package vibe.tube.feature.account
 import androidx.compose.material3.toShape
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,23 +21,30 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import vibe.tube.R
 import vibe.tube.account.AccountSession
@@ -77,9 +85,16 @@ fun AccountScreen(
     var confirm by remember { mutableStateOf<Confirm?>(null) }
     val active = context?.let { sessions[it.accountId] }
 
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0),
-        topBar = { TopAppBar(title = { Text(stringResource(R.string.nav_account)) }) },
+        topBar = {
+            MediumFlexibleTopAppBar(
+                title = { Text(stringResource(R.string.nav_account)) },
+                scrollBehavior = scrollBehavior,
+            )
+        },
     ) { inner ->
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -106,37 +121,37 @@ fun AccountScreen(
             }
             if (active != null && active.identities.size > 1) {
                 item {
-                    Text(stringResource(R.string.account_channels), style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        stringResource(R.string.account_channels_note),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        Text(stringResource(R.string.account_channels), style = MaterialTheme.typography.titleMediumEmphasized)
+                        Text(
+                            stringResource(R.string.account_channels_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-                items(active.identities, key = { "id:${it.key}" }) { identity ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .selectable(active.activeIdentityKey == identity.key, role = Role.RadioButton) {
-                                viewModel.switchIdentity(identity.key)
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+                        active.identities.forEachIndexed { index, identity ->
+                            val isSelected = active.activeIdentityKey == identity.key
+                            SegmentedListItem(
+                                selected = isSelected,
+                                onClick = { viewModel.switchIdentity(identity.key) },
+                                shapes = vibe.tube.ui.components.vibeSegmentedShapes(index = index, count = active.identities.size),
+                                colors = vibe.tube.ui.components.vibeSegmentedColors(),
+                                leadingContent = { Avatar(identity.avatarUrl, Sizing.avatarMedium) },
+                                supportingContent = identity.handle?.let { handle -> { Text(handle) } },
+                                trailingContent = { RadioButton(selected = isSelected, onClick = null) },
+                            ) {
+                                Text(identity.name, style = MaterialTheme.typography.bodyLarge)
                             }
-                            .padding(vertical = Spacing.xs),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-                    ) {
-                        RadioButton(selected = active.activeIdentityKey == identity.key, onClick = null)
-                        Avatar(identity.avatarUrl, Sizing.avatarMedium)
-                        Column(Modifier.weight(1f)) {
-                            Text(identity.name, style = MaterialTheme.typography.bodyLarge)
-                            identity.handle?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                         }
                     }
                 }
             }
             if (active != null) {
                 item {
-                    HorizontalDivider()
-                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm), modifier = Modifier.padding(top = Spacing.sm)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                         OutlinedButton(shapes = ButtonDefaults.shapes(), onClick = { confirm = Confirm.Logout(active.id) }, modifier = Modifier.fillMaxWidth()) {
                             VIconImage(VIcon.Logout, null)
                             Text(stringResource(R.string.action_sign_out), Modifier.padding(start = Spacing.sm))
@@ -150,12 +165,25 @@ fun AccountScreen(
                 }
             }
             item {
-                ListItem(
-                    modifier = Modifier.clickable(role = Role.Button, onClick = onSettings),
-                    leadingContent = { VIconImage(VIcon.Settings, null) },
-                    headlineContent = { Text(stringResource(R.string.settings_title)) },
-                    trailingContent = { VIconImage(VIcon.ArrowForward, null) },
-                )
+                SegmentedListItem(
+                    onClick = onSettings,
+                    shapes = vibe.tube.ui.components.vibeSegmentedShapes(index = 0, count = 1),
+                    colors = vibe.tube.ui.components.vibeSegmentedColors(),
+                    leadingContent = {
+                        androidx.compose.foundation.layout.Box(
+                            Modifier
+                                .size(40.dp)
+                                .clip(androidx.compose.foundation.shape.CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            VIconImage(VIcon.Settings, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                        }
+                    },
+                    trailingContent = { VIconImage(VIcon.ArrowForward, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                ) {
+                    Text(stringResource(R.string.settings_title), style = MaterialTheme.typography.titleMediumEmphasized)
+                }
             }
         }
     }
@@ -177,11 +205,22 @@ fun AccountScreen(
 
 @Composable
 private fun GuestCard(onLogin: () -> Unit, saved: (@Composable () -> Unit)?) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+    Card(
+        shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
         Column(Modifier.padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-            Text(stringResource(R.string.account_guest_title), style = MaterialTheme.typography.titleLarge)
+            Text(stringResource(R.string.account_guest_title), style = MaterialTheme.typography.headlineSmallEmphasized)
             Text(stringResource(R.string.account_guest_body), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Button(shapes = ButtonDefaults.shapes(), onClick = onLogin) { Text(stringResource(R.string.action_sign_in)) }
+            val ctaHeight = ButtonDefaults.MediumContainerHeight
+            Button(
+                onClick = onLogin,
+                modifier = Modifier.fillMaxWidth().padding(top = Spacing.xs).heightIn(ctaHeight),
+                shapes = ButtonDefaults.shapesFor(ctaHeight),
+                contentPadding = ButtonDefaults.contentPaddingFor(ctaHeight),
+            ) {
+                Text(stringResource(R.string.action_sign_in), style = ButtonDefaults.textStyleFor(ctaHeight))
+            }
             saved?.let {
                 HorizontalDivider()
                 it()
@@ -192,12 +231,15 @@ private fun GuestCard(onLogin: () -> Unit, saved: (@Composable () -> Unit)?) {
 
 @Composable
 private fun ActiveCard(account: AccountSession, auth: AuthState, onLogin: () -> Unit, saved: @Composable () -> Unit) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+    Card(
+        shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
         Column(Modifier.padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.lg)) {
                 Avatar(account.activeIdentity?.avatarUrl ?: account.avatarUrl, Sizing.avatarHero / 1.5f, shape = androidx.compose.material3.MaterialShapes.Cookie12Sided.toShape())
                 Column(Modifier.weight(1f)) {
-                    Text(account.activeIdentity?.name ?: account.name, style = MaterialTheme.typography.titleLarge)
+                    Text(account.activeIdentity?.name ?: account.name, style = MaterialTheme.typography.headlineSmallEmphasized)
                     (account.activeIdentity?.handle ?: account.handle)?.let {
                         Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -210,7 +252,18 @@ private fun ActiveCard(account: AccountSession, auth: AuthState, onLogin: () -> 
                 is AuthState.Unverified -> R.string.account_status_unverified to VIcon.CloudOff
                 AuthState.Guest -> R.string.account_status_guest to VIcon.Person
             }
-            AssistChip(onClick = {}, label = { Text(stringResource(label)) }, leadingIcon = { VIconImage(icon, null) })
+            val statusBg = if (auth is AuthState.Expired) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer
+            val statusFg = if (auth is AuthState.Expired) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer
+            Surface(shape = CircleShape, color = statusBg, contentColor = statusFg) {
+                Row(
+                    Modifier.padding(horizontal = Spacing.md, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    VIconImage(icon, null, Modifier.size(16.dp), tint = statusFg)
+                    Text(stringResource(label), style = MaterialTheme.typography.labelMediumEmphasized)
+                }
+            }
             if (auth is AuthState.Expired) {
                 Banner(
                     stringResource(R.string.feed_session_expired_body),
@@ -236,8 +289,8 @@ private fun SavedAccounts(
     onAdd: () -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val rotation by animateFloatAsState(if (expanded) 180f else 0f, androidx.compose.animation.core.tween(240, easing = vibe.tube.ui.components.EmphasizedDecelerate), label = "chevron")
-    Column(Modifier.animateContentSize(androidx.compose.animation.core.tween(240, easing = vibe.tube.ui.components.EmphasizedDecelerate))) {
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "chevron")
+    Column(Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec())) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -248,36 +301,47 @@ private fun SavedAccounts(
             horizontalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
             Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.account_saved_accounts), style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.account_saved_accounts), style = MaterialTheme.typography.titleMediumEmphasized)
                 Text(
                     pluralStringResource(R.plurals.account_count, sessions.size, sessions.size),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            VIconImage(VIcon.ExpandMore, null, Modifier.rotate(rotation))
+            VIconImage(VIcon.ExpandMore, null, Modifier.graphicsLayer { rotationZ = rotation })
         }
         if (expanded) {
-            sessions.forEach { account ->
-                val isActive = account.id == activeId
-                ListItem(
-                    modifier = Modifier.clickable(enabled = !isActive, role = Role.Button) { onSwitch(account.id) },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    leadingContent = { Avatar(account.avatarUrl, Sizing.avatarLarge, shape = androidx.compose.material3.MaterialShapes.Cookie12Sided.toShape()) },
-                    headlineContent = { Text(account.name) },
-                    supportingContent = { Text(account.handle ?: stringResource(R.string.account_no_handle)) },
-                    trailingContent = {
-                        if (isActive) {
-                            AssistChip(onClick = {}, label = { Text(stringResource(R.string.account_active)) })
-                        } else {
-                            TextButton(shapes = ButtonDefaults.shapes(), onClick = { onSignOut(account.id) }) { Text(stringResource(R.string.action_sign_out)) }
-                        }
-                    },
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+                sessions.forEachIndexed { index, account ->
+                    val isActive = account.id == activeId
+                    SegmentedListItem(
+                        onClick = { if (!isActive) onSwitch(account.id) },
+                        shapes = vibe.tube.ui.components.vibeSegmentedShapes(index = index, count = sessions.size),
+                        colors = vibe.tube.ui.components.vibeSegmentedColors(),
+                        leadingContent = { Avatar(account.avatarUrl, Sizing.avatarLarge, shape = androidx.compose.material3.MaterialShapes.Cookie12Sided.toShape()) },
+                        supportingContent = { Text(account.handle ?: stringResource(R.string.account_no_handle)) },
+                        trailingContent = {
+                            if (isActive) {
+                                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
+                                    Text(
+                                        stringResource(R.string.account_active),
+                                        style = MaterialTheme.typography.labelSmallEmphasized,
+                                        modifier = Modifier.padding(horizontal = Spacing.sm, vertical = 4.dp),
+                                    )
+                                }
+                            } else {
+                                TextButton(shapes = ButtonDefaults.shapes(), onClick = { onSignOut(account.id) }) { Text(stringResource(R.string.action_sign_out)) }
+                            }
+                        },
+                    ) {
+                        Text(account.name, style = if (isActive) MaterialTheme.typography.titleSmallEmphasized else MaterialTheme.typography.bodyLarge)
+                    }
+                }
             }
-            FilledTonalButton(shapes = ButtonDefaults.shapes(), onClick = onAdd, modifier = Modifier.padding(top = Spacing.xs)) {
+            FilledTonalButton(shapes = ButtonDefaults.shapes(), onClick = onAdd, modifier = Modifier.padding(top = Spacing.sm)) {
                 VIconImage(VIcon.PersonAdd, null)
-                Text(stringResource(R.string.account_add), Modifier.padding(start = Spacing.sm))
+                Spacer(Modifier.size(Spacing.sm))
+                Text(stringResource(R.string.account_add))
             }
         }
     }

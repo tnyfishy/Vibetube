@@ -69,6 +69,10 @@ data class PlayerUiState(
     val videoAspect: Float = 16f / 9f,
                                                                                                           
     val staged: Boolean = false,
+    /** The source playing now really is a single audio-only stream. */
+    val audioOnly: Boolean = false,
+    /** Frames for the seek bar's preview; null when the source has none. */
+    val storyboard: vibe.tube.youtube.player.Storyboard? = null,
 ) {
     val hasNext: Boolean get() = queueIndex in 0 until queue.size - 1
     val hasPrevious: Boolean get() = queueIndex > 0

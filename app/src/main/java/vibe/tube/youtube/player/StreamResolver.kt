@@ -1,6 +1,8 @@
 package vibe.tube.youtube.player
 
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -25,28 +27,80 @@ import vibe.tube.youtube.parser.str
 import vibe.tube.youtube.parser.textOf
 import vibe.tube.youtube.potoken.BotGuardCodec
 import vibe.tube.youtube.potoken.PoTokenMinter
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import vibe.tube.youtube.cipher.CipherDeobfuscator
-import vibe.tube.youtube.cipher.CipherHttp
 import vibe.tube.youtube.cipher.PipePipeNsigDecoder
 import vibe.tube.player.sabr.core.SabrBase64
 import vibe.tube.player.sabr.integration.SabrFormat
 import vibe.tube.player.sabr.integration.SabrOffer
 
+interface KidsChannelStore {
+    fun read(): Set<String>
+    fun write(channels: Set<String>)
+}
+
+interface WebTokenModeStore {
+    fun read(): String?
+    fun write(mode: String?)
+}
+
 class StreamResolver(
     private val client: InnerTubeClient,
     private val clock: Clock = Clock.System,
     private val profiles: List<ClientProfile> = DEFAULT_PROFILES,
-                                                                                                                        
+
     private val profileTimeoutMs: Long = PROFILE_TIMEOUT_MS,
     val gates: ClientGateRegistry = ClientGateRegistry(clockMs = { clock.nowMillis() }),
     private val fallback: (suspend (videoId: String, locale: ContentLocale) -> ResolvedMedia)? = null,
     private val fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
     private val poTokens: PoTokenMinter? = null,
+    private val streamProbe: StreamAvailabilityProbe = StreamAvailabilityProbe(),
+    private val embedConfigs: EmbedConfigFetcher = EmbedConfigFetcher(),
+    private val kidsChannelStore: KidsChannelStore? = null,
+    private val webTokenModeStore: WebTokenModeStore? = null,
 ) {
+    private enum class WebTokenMode { VideoBound, VisitorBound }
+
+    private sealed interface WebDirectOutcome {
+        class Playable(val result: ResolveResult.Playable) : WebDirectOutcome
+        data object Refused : WebDirectOutcome
+        data object Unavailable : WebDirectOutcome
+    }
+
+    private data class PrestartOutcome(val result: ResolveResult?, val error: AppError?)
+
+    @Volatile private var lastKidsWinner: String? = null
+    @Volatile private var lastGeneralWinner: String? = null
+    @Volatile private var webDirectTokenMode: WebTokenMode? = null
+    @Volatile private var cachedVisitorPot: Triple<String, String, Long>? = null
+
+    private val kidsVideos = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?) = size > 500
+    }
+
+    private val kidsChannels = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?) = size > 200
+    }
+
     init {
+        kidsChannelStore?.read()?.forEach { ch ->
+            if (ch.isNotBlank()) kidsChannels[ch] = true
+        }
+        webDirectTokenMode = webTokenModeStore?.read()?.let { saved ->
+            WebTokenMode.entries.firstOrNull { it.name == saved }
+        }
         // GVS walls these two per visitor, not per client: a fresh visitor is served on them again.
-        gates.onGated = { client -> if (client in VISITOR_WALLED_CLIENTS) { rerollVisitor(); gates.clear() } }
+        gates.onGated = { client ->
+            if (client == lastKidsWinner) lastKidsWinner = null
+            if (client == lastGeneralWinner) lastGeneralWinner = null
+            if (client == WEB_DIRECT_CLIENT) setWebTokenMode(null)
+            if (client in VISITOR_WALLED_CLIENTS) { rerollVisitor(); gates.clear() }
+        }
+    }
+
+    private fun setWebTokenMode(mode: WebTokenMode?) {
+        webDirectTokenMode = mode
+        webTokenModeStore?.write(mode?.name)
     }
 
     /**
@@ -59,11 +113,37 @@ class StreamResolver(
         locale: ContentLocale,
         auth: RequestAuth?,
         skipClients: Set<String> = emptySet(),
-    ): ResolveResult =
+        audioOnly: Boolean = false,
+        channelId: String? = null,
+        allowSabr: Boolean = true,
+    ): ResolveResult {
+        val key = ResolveKey(videoId, locale, auth?.accountId, skipClients, audioOnly, allowSabr)
         // A queued-next prefetch and the load that follows it join one ladder instead of opening two.
-        coalescer.run(ResolveKey(videoId, locale, auth?.accountId, skipClients)) { resolveOnce(videoId, locale, auth, skipClients) }
+        return coalescer.run(key) {
+            if (skipClients.isEmpty()) {
+                resolvedCache.get(key)?.let {
+                    android.util.Log.i("Resolver", "$videoId cache: playable client=${it.clientName}")
+                    return@run ResolveResult.Playable(it)
+                }
+            } else {
+                resolvedCache.remove(key.copy(skip = emptySet()))
+            }
+            val generation = resolvedCache.generation
+            val result = resolveOnce(videoId, locale, auth, skipClients, audioOnly, channelId, allowSabr)
+            if (result is ResolveResult.Playable && skipClients.isEmpty()) resolvedCache.put(key, result.media, generation)
+            result
+        }
+    }
 
-    private data class ResolveKey(val videoId: String, val locale: ContentLocale, val accountId: String?, val skip: Set<String>)
+    private data class ResolveKey(
+        val videoId: String,
+        val locale: ContentLocale,
+        val accountId: String?,
+        val skip: Set<String>,
+        val audioOnly: Boolean,
+        val allowSabr: Boolean,
+    )
+    private val resolvedCache = ResolvedMediaCache<ResolveKey>(clock)
 
     private val coalescer = InFlightRequestCoalescer<ResolveKey, ResolveResult>(
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO),
@@ -74,13 +154,16 @@ class StreamResolver(
         locale: ContentLocale,
         auth: RequestAuth?,
         skipClients: Set<String>,
+        audioOnly: Boolean,
+        channelId: String? = null,
+        allowSabr: Boolean = true,
     ): ResolveResult {
-        var outcome = ladder(videoId, locale, auth, skipClients)
+        var outcome = ladder(videoId, locale, auth, skipClients, audioOnly, channelId)
         if (outcome is ResolveResult.Blocked && outcome.failure == PlaybackFailure.BotCheck) {
             android.util.Log.w("Resolver", "$videoId: every client was bot-walled, retrying with a fresh visitor")
             rerollVisitor()
             val retry = try {
-                ladder(videoId, locale, auth, skipClients)
+                ladder(videoId, locale, auth, skipClients, audioOnly, channelId)
             } catch (e: AppError.Network) {
                 null
             } catch (e: AppError.Parse) {
@@ -88,7 +171,7 @@ class StreamResolver(
             }
             if (retry != null) outcome = retry
         }
-        if (outcome is ResolveResult.Blocked && outcome.failure !in TERMINAL_FAILURES && SABR_ENABLED && poTokens != null && SABR_CLIENT !in skipClients) {
+        if (!audioOnly && allowSabr && outcome is ResolveResult.Blocked && outcome.failure !in TERMINAL_FAILURES && SABR_ENABLED && poTokens != null && SABR_CLIENT !in skipClients) {
             // Nothing direct plays: a durable web session is worth more than the extractor unattested URLs.
             val offer = try {
                 withTimeoutOrNull(SABR_LAST_RESORT_MS) { resolveSabr(videoId, locale) }
@@ -113,12 +196,12 @@ class StreamResolver(
                 android.util.Log.w("Resolver", "$videoId fallback: ${e.javaClass.simpleName}")
                 null
             }
-            if (media != null && (media.muxed.isNotEmpty() || media.videoOnly.isNotEmpty() || media.audioOnly.isNotEmpty() || media.hlsUrl != null)) {
+            if (media != null && (if (audioOnly) media.audioOnly.isNotEmpty() || media.isLive else media.muxed.isNotEmpty() || media.videoOnly.isNotEmpty() || media.audioOnly.isNotEmpty() || media.hlsUrl != null)) {
                 android.util.Log.i("Resolver", "$videoId fallback: playable")
                 return ResolveResult.Playable(media)
             }
         }
-        if (outcome is ResolveResult.Playable) return upgradeIfLow(outcome, videoId, locale, skipClients)
+        if (outcome is ResolveResult.Playable && !audioOnly) return upgradeIfLow(outcome, videoId, locale, skipClients, isKids = isKidsVideo(videoId, channelId), allowSabr = allowSabr)
         return outcome
     }
 
@@ -131,16 +214,17 @@ class StreamResolver(
         videoId: String,
         locale: ContentLocale,
         skipClients: Set<String>,
+        isKids: Boolean = false,
+        allowSabr: Boolean = true,
     ): ResolveResult {
         val media = direct.media
         if (media.isLive || media.clientName == FALLBACK_CLIENT) return direct
         val directHeight = MediaPlanner.availableHeights(media).firstOrNull() ?: 0
         if (directHeight >= UPGRADE_FLOOR) return direct
-        val wantExtractor = fallback != null && FALLBACK_CLIENT !in skipClients
-        val wantSabr = SABR_ENABLED && poTokens != null && SABR_CLIENT !in skipClients
+        val wantSabr = allowSabr && SABR_ENABLED && poTokens != null && SABR_CLIENT !in skipClients
+        val wantExtractor = fallback != null && FALLBACK_CLIENT !in skipClients && !(isKids && !wantSabr)
         if (!wantExtractor && !wantSabr) return direct
-        // The extractor and a SABR session race inside one budget; whichever reaches a higher rung wins, and a SABR
-        // offer rides along on the winner so the planner can still prefer it under the quality cap.
+        // The extractor and a SABR session race inside one budget; as soon as either reaches the floor we ship immediately.
         val (extracted, offer) = kotlinx.coroutines.coroutineScope {
             val ext = async {
                 if (!wantExtractor) null else try {
@@ -160,7 +244,30 @@ class StreamResolver(
                     null
                 }
             }
-            ext.await() to sabr.await()
+            if (!wantExtractor) null to sabr.await()
+            else if (!wantSabr) ext.await() to null
+            else {
+                var extDone: ResolvedMedia? = null
+                var sabrDone: SabrOffer? = null
+                var earlyWinner: Pair<ResolvedMedia?, SabrOffer?>? = null
+                val firstExt = select<Boolean> {
+                    ext.onAwait { res -> extDone = res; true }
+                    sabr.onAwait { res -> sabrDone = res; false }
+                }
+                if (firstExt) {
+                    val h = extDone?.let { MediaPlanner.availableHeights(it).firstOrNull() } ?: 0
+                    if (h >= UPGRADE_FLOOR) {
+                        sabr.cancel()
+                        earlyWinner = extDone to null
+                    }
+                } else {
+                    if ((sabrDone?.maxHeight ?: 0) >= UPGRADE_FLOOR) {
+                        ext.cancel()
+                        earlyWinner = null to sabrDone
+                    }
+                }
+                earlyWinner ?: if (firstExt) extDone to sabr.await() else ext.await() to sabrDone
+            }
         }
         val extractedHeight = extracted?.let { MediaPlanner.availableHeights(it).firstOrNull() } ?: 0
         val base = if (extracted != null && extractedHeight > directHeight) extracted else media
@@ -180,11 +287,59 @@ class StreamResolver(
         ),
     )
 
+    /** Pre-warms both web and native visitor identities in parallel at app startup so the first video needs no `/visitor_id` round trip. */
+    suspend fun warmUp(locale: ContentLocale = ContentLocale.Default) {
+        try {
+            kotlinx.coroutines.coroutineScope {
+                launch {
+                    try {
+                        webVisitorData(liveProfile(SABR_PROFILES.first()), locale)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
+                launch {
+                    try {
+                        profiles.firstOrNull { it.nativeApp }?.let { nativeProfile ->
+                            nativeVisitorData(nativeProfile.copy(userAgent = nativeUserAgent(nativeProfile, locale)), locale)
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
     /** A bot wall is a verdict about one visitor identity; start the next attempt from a new one. */
     fun rerollVisitor() {
+        resolvedCache.clear()
+        lastKidsWinner = null
+        lastGeneralWinner = null
+        setWebTokenMode(null)
+        cachedVisitorPot = null
         nativeVisitor = null
         webVisitor = null
         client.resetGuestVisitor()
+    }
+
+    private suspend fun safeRequest(
+        videoId: String,
+        locale: ContentLocale,
+        auth: RequestAuth?,
+        profile: ClientProfile,
+        audioOnly: Boolean,
+    ): PrestartOutcome = try {
+        PrestartOutcome(request(videoId, locale, auth, profile, audioOnly), null)
+    } catch (e: AppError.Network) {
+        PrestartOutcome(null, e)
+    } catch (e: AppError.Parse) {
+        PrestartOutcome(null, e)
     }
 
     private suspend fun ladder(
@@ -192,50 +347,188 @@ class StreamResolver(
         locale: ContentLocale,
         auth: RequestAuth?,
         skipClients: Set<String>,
+        audioOnly: Boolean,
+        channelId: String? = null,
+        learnChannelOnSuccess: Boolean = false,
     ): ResolveResult {
         var firstBlocked: ResolveResult.Blocked? = null
         var lastError: AppError? = null
         var webTried = false
-        for (profile in gates.demoted(profiles) { it.name }) {
-            if (profile.name in skipClients) continue
-            val started = clock.nowMillis()
-            val result = try {
-                withTimeoutOrNull(profileTimeoutMs) { request(videoId, locale, null, profile) }
-            } catch (e: AppError.Network) {
-                android.util.Log.w("Resolver", "$videoId ${profile.name}: network ${e.httpCode ?: e.message}")
-                lastError = e
-                continue
-            } catch (e: AppError.Parse) {
-                android.util.Log.w("Resolver", "$videoId ${profile.name}: unreadable response")
-                lastError = e
-                continue
+        // A request the web attempt started early for the next client; the ladder takes it up in its turn.
+        val ahead = kotlinx.coroutines.CoroutineScope(kotlin.coroutines.coroutineContext + kotlinx.coroutines.SupervisorJob(kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]))
+        var prestarted: Pair<String, kotlinx.coroutines.Deferred<ResolveResult?>>? = null
+        var webTask: kotlinx.coroutines.Deferred<WebDirectOutcome>? = null
+        if (WEB_DIRECT_CLIENT in skipClients) setWebTokenMode(null)
+        val kids = isKidsVideo(videoId, channelId)
+        val order = gates.demoted(profiles) { it.name }.let { base ->
+            if (kids) kidsOrder(base) else promoteWinner(base, lastGeneralWinner)
+        }
+        val includeSabr = !audioOnly && SABR_ENABLED && SABR_CLIENT !in skipClients
+        try {
+            // Kids/label videos: race MWEB directly against WEB_EMBEDDED_PLAYER / TVHTML5 rather than
+            // blocking behind MWEB's budget while a fast embed response is already waiting.
+            if (kids && !webTried && poTokens != null && WEB_DIRECT_CLIENT !in skipClients && !gates.isGated(WEB_DIRECT_CLIENT)) {
+                webTried = true
+                webTask = ahead.async { webDirect(videoId, locale, audioOnly, includeSabr) }
             }
-            if (result == null) {
-                android.util.Log.w("Resolver", "$videoId ${profile.name}: timeout after ${clock.nowMillis() - started}ms")
-                lastError = AppError.Network(null, "timeout")
-                continue
-            }
-            when (result) {
-                is ResolveResult.Playable -> {
-                    android.util.Log.i("Resolver", "$videoId ${profile.name}: playable")
-                    return result
+            for ((index, profile) in order.withIndex()) {
+                if (profile.name in skipClients) continue
+                val started = clock.nowMillis()
+                val early = prestarted?.takeIf { it.first == profile.name }?.second
+                prestarted = null
+                val activeWeb = webTask
+                val result: ResolveResult?
+                if (activeWeb != null) {
+                    val profileTask = ahead.async {
+                        if (early != null) {
+                            try {
+                                PrestartOutcome(early.await(), null)
+                            } catch (e: AppError.Network) {
+                                PrestartOutcome(null, e)
+                            } catch (e: AppError.Parse) {
+                                PrestartOutcome(null, e)
+                            }
+                        } else {
+                            safeRequest(videoId, locale, null, profile, audioOnly)
+                        }
+                    }
+                    val webWonSelect = select<Boolean> {
+                        activeWeb.onAwait { true }
+                        profileTask.onAwait { false }
+                    }
+                    if (webWonSelect) {
+                        val outcome = activeWeb.await()
+                        webTask = null
+                        if (outcome is WebDirectOutcome.Playable) {
+                            profileTask.cancel()
+                            lastKidsWinner = WEB_DIRECT_CLIENT
+                            if (learnChannelOnSuccess) markKidsChannel(channelId ?: outcome.result.media.channelId)
+                            return outcome.result
+                        }
+                        val profOutcome = profileTask.await()
+                        if (profOutcome.error != null) {
+                            when (val err = profOutcome.error) {
+                                is AppError.Network -> android.util.Log.w("Resolver", "$videoId ${profile.name}: network ${err.httpCode ?: err.message}")
+                                is AppError.Parse -> android.util.Log.w("Resolver", "$videoId ${profile.name}: unreadable response")
+                                else -> Unit
+                            }
+                            lastError = profOutcome.error
+                            continue
+                        }
+                        result = profOutcome.result
+                    } else {
+                        val profOutcome = profileTask.await()
+                        if (profOutcome.error != null) {
+                            when (val err = profOutcome.error) {
+                                is AppError.Network -> android.util.Log.w("Resolver", "$videoId ${profile.name}: network ${err.httpCode ?: err.message}")
+                                is AppError.Parse -> android.util.Log.w("Resolver", "$videoId ${profile.name}: unreadable response")
+                                else -> Unit
+                            }
+                            lastError = profOutcome.error
+                            continue
+                        }
+                        result = profOutcome.result
+                        if (result is ResolveResult.Playable && (!audioOnly || result.media.audioOnly.isNotEmpty() || result.media.isLive)) {
+                            val hasPrerollHold = result.media.prerollDeadlineMs > clock.nowMillis()
+                            if (hasPrerollHold) {
+                                val graceMs = minOf(KIDS_PREROLL_RACE_GRACE_MS, (result.media.prerollDeadlineMs - clock.nowMillis()).coerceAtLeast(0L))
+                                val webGrace = withTimeoutOrNull(graceMs) { activeWeb.await() }
+                                if (webGrace is WebDirectOutcome.Playable) {
+                                    lastKidsWinner = WEB_DIRECT_CLIENT
+                                    if (learnChannelOnSuccess) markKidsChannel(channelId ?: webGrace.result.media.channelId)
+                                    return webGrace.result
+                                }
+                                if (webGrace != null) webTask = null
+                            }
+                            webTask?.cancel()
+                            webTask = null
+                            lastKidsWinner = profile.name
+                            if (learnChannelOnSuccess) markKidsChannel(channelId ?: result.media.channelId)
+                            android.util.Log.i("Resolver", "$videoId ${profile.name}: playable (kids-race)")
+                            return result
+                        }
+                        if (result is ResolveResult.Blocked && result.failure in TERMINAL_FAILURES) {
+                            activeWeb.cancel()
+                            webTask = null
+                            return result
+                        }
+                    }
+                } else {
+                    result = try {
+                        if (early != null) early.await() else request(videoId, locale, null, profile, audioOnly)
+                    } catch (e: AppError.Network) {
+                        android.util.Log.w("Resolver", "$videoId ${profile.name}: network ${e.httpCode ?: e.message}")
+                        lastError = e
+                        continue
+                    } catch (e: AppError.Parse) {
+                        android.util.Log.w("Resolver", "$videoId ${profile.name}: unreadable response")
+                        lastError = e
+                        continue
+                    }
                 }
-                is ResolveResult.Blocked -> {
-                    android.util.Log.w("Resolver", "$videoId ${profile.name}: blocked ${result.failure} ${result.detail}")
-                    if (firstBlocked == null || firstBlocked.failure == PlaybackFailure.BotCheck) firstBlocked = result
-                    if (result.failure in TERMINAL_FAILURES) return result
-                    // Kids and label videos are UNPLAYABLE on the app clients. A web session serves them at once, where
-                    // the TV client holds every byte until its pre-roll window has passed.
-                    if (result.failure == PlaybackFailure.Unavailable && !webTried && poTokens != null && WEB_DIRECT_CLIENT !in skipClients) {
-                        webTried = true
-                        webDirect(videoId, locale)?.let { return it }
+                if (result == null) {
+                    android.util.Log.w("Resolver", "$videoId ${profile.name}: timeout after ${clock.nowMillis() - started}ms")
+                    lastError = AppError.Network(null, "timeout")
+                    continue
+                }
+                when (result) {
+                    is ResolveResult.Playable -> {
+                        if (audioOnly && result.media.audioOnly.isEmpty() && !result.media.isLive) {
+                            if (firstBlocked == null) firstBlocked = ResolveResult.Blocked(PlaybackFailure.Unavailable, "no audio stream", profile.name)
+                            continue
+                        }
+                        if (kids) {
+                            lastKidsWinner = profile.name
+                            if (learnChannelOnSuccess) markKidsChannel(channelId ?: result.media.channelId)
+                        } else if (!gates.isGated(profile.name) && profiles.size >= 4) {
+                            lastGeneralWinner = profile.name
+                        }
+                        android.util.Log.i("Resolver", "$videoId ${profile.name}: playable")
+                        return result
+                    }
+                    is ResolveResult.Blocked -> {
+                        android.util.Log.w("Resolver", "$videoId ${profile.name}: blocked ${result.failure} ${result.detail}")
+                        if (firstBlocked == null || firstBlocked.failure == PlaybackFailure.BotCheck) firstBlocked = result
+                        if (result.failure in TERMINAL_FAILURES) return result
+                        // The first app client to call it unavailable marks a kids or label video: the rest of this
+                        // resolve follows the kids order instead of walking every app client.
+                        if (!kids && profile.nativeApp && result.failure == PlaybackFailure.Unavailable) {
+                            markKidsVideo(videoId)
+                            android.util.Log.i("Resolver", "$videoId: unavailable on app clients, using the kids order")
+                            return ladder(videoId, locale, auth, skipClients + profile.name, audioOnly, channelId, learnChannelOnSuccess = true)
+                        }
+                        // Kids and label videos are UNPLAYABLE on the app clients. A web session serves them at once, where
+                        // the TV client holds every byte until its pre-roll window has passed.
+                        if (result.failure == PlaybackFailure.Unavailable && !webTried && poTokens != null && WEB_DIRECT_CLIENT !in skipClients && !gates.isGated(WEB_DIRECT_CLIENT)) {
+                            webTried = true
+                            // The web answer can still be refused by the host, and the TV client behind it waits out a
+                            // pre-roll window; that window runs while the web attempt is decided, not after it.
+                            val next = order.drop(index + 1).firstOrNull { it.name !in skipClients }
+                            prestarted = next?.let { n -> n.name to ahead.async { request(videoId, locale, null, n, audioOnly) } }
+                            val webOutcome = webDirect(videoId, locale, audioOnly, includeSabr)
+                            if (webOutcome is WebDirectOutcome.Playable) {
+                                if (kids) lastKidsWinner = WEB_DIRECT_CLIENT
+                                if (learnChannelOnSuccess) markKidsChannel(channelId ?: webOutcome.result.media.channelId)
+                                return webOutcome.result
+                            }
+                        }
                     }
                 }
             }
+            webTask?.let { pendingWeb ->
+                val webOutcome = pendingWeb.await()
+                if (webOutcome is WebDirectOutcome.Playable) {
+                    lastKidsWinner = WEB_DIRECT_CLIENT
+                    if (learnChannelOnSuccess) markKidsChannel(channelId ?: webOutcome.result.media.channelId)
+                    return webOutcome.result
+                }
+            }
+        } finally {
+            ahead.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         }
         if (auth != null && client.clientConfig.clientName !in skipClients) {
             val authenticated = try {
-                withTimeoutOrNull(profileTimeoutMs) { request(videoId, locale, auth, null) }
+                request(videoId, locale, auth, null, audioOnly)
                     .also { if (it == null) lastError = AppError.Network(null, "timeout") }
             } catch (e: AppError.SessionExpired) {
                 throw e
@@ -246,7 +539,7 @@ class StreamResolver(
                 lastError = e
                 null
             }
-            if (authenticated is ResolveResult.Playable) return authenticated
+            if (authenticated is ResolveResult.Playable && (!audioOnly || authenticated.media.audioOnly.isNotEmpty() || authenticated.media.isLive)) return authenticated
             if (authenticated is ResolveResult.Blocked && (firstBlocked == null || firstBlocked.failure == PlaybackFailure.BotCheck)) {
                 firstBlocked = authenticated
             }
@@ -255,41 +548,231 @@ class StreamResolver(
         throw lastError ?: AppError.Playback(PlaybackFailure.Unavailable)
     }
 
+    /** Remembers [videoId] (and optionally [channelId]) as made for kids or a label video. */
+    fun markKidsVideo(videoId: String, channelId: String? = null) {
+        synchronized(kidsVideos) { kidsVideos[videoId] = true }
+        markKidsChannel(channelId)
+    }
+
+    fun markKidsChannel(channelId: String?) {
+        val clean = channelId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val snapshot = synchronized(kidsChannels) {
+            if (kidsChannels[clean] == true) return
+            kidsChannels[clean] = true
+            kidsChannels.keys.toSet()
+        }
+        kidsChannelStore?.write(snapshot)
+    }
+
+    fun isKidsVideo(videoId: String, channelId: String? = null): Boolean {
+        if (synchronized(kidsVideos) { kidsVideos[videoId] == true }) return true
+        val clean = channelId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return synchronized(kidsChannels) { kidsChannels[clean] == true }
+    }
+
+    private fun promoteWinner(order: List<ClientProfile>, winner: String?): List<ClientProfile> {
+        if (winner == null || profiles.size < 4 || gates.isGated(winner)) return order
+        val index = order.indexOfFirst { it.name == winner }
+        if (index <= 0) return order
+        return listOf(order[index]) + order.filterIndexed { i, _ -> i != index }
+    }
+
+    /** Kids and label videos race TVHTML5 (direct HD adaptive, 0 PoToken) and embed web clients alongside MWEB over blocked app clients. */
+    private fun kidsOrder(order: List<ClientProfile>): List<ClientProfile> {
+        val (solvers, rest) = order.partition { it.solvesFormats }
+        val preferredNames = listOfNotNull(lastKidsWinner, "TVHTML5", "WEB_EMBEDDED_PLAYER").distinct()
+        val orderedSolvers = buildList {
+            for (name in preferredNames) {
+                solvers.firstOrNull { it.name == name && !gates.isGated(name) }?.let(::add)
+            }
+            solvers.filterTo(this) { it !in this }
+        }
+        val (apps, others) = rest.partition { it.nativeApp || it.name == "ANDROID_VR" }
+        return orderedSolvers + others + apps
+    }
+
+    private suspend fun mintVisitorPot(visitor: String): String? {
+        val visitorId = BotGuardCodec.visitorId(visitor) ?: return null
+        val now = clock.nowMillis()
+        cachedVisitorPot?.takeIf { it.first == visitorId && now - it.third < VISITOR_POT_TTL_MS }?.let { return it.second }
+        val minted = withTimeoutOrNull(POT_WAIT_MS) { poTokens?.mint(visitorId) } ?: return null
+        cachedVisitorPot = Triple(visitorId, minted, clock.nowMillis())
+        return minted
+    }
+
+    private fun rebindPot(media: ResolvedMedia, pot: String): ResolvedMedia {
+        fun rebind(format: StreamFormat) = format.copy(
+            url = format.url.toHttpUrl().newBuilder().setQueryParameter("pot", pot).build().toString(),
+        )
+        return media.copy(
+            videoOnly = media.videoOnly.map(::rebind),
+            audioOnly = media.audioOnly.map(::rebind),
+            muxed = media.muxed.map(::rebind),
+        )
+    }
+
     /**
-     * The web player's own direct URLs, attested with the tokens the app mints: the video-bound token on the request and
-     * the visitor-bound one on every URL. Null, inside a short budget, sends the ladder on to the next client.
+     * GVS binding varies with the web client's experiment. When unknown, probe both video-bound
+     * and visitor-bound tokens in parallel so only one network probe round trip is paid.
      */
-    private suspend fun webDirect(videoId: String, locale: ContentLocale): ResolveResult.Playable? {
+    private suspend fun webDirect(videoId: String, locale: ContentLocale, audioOnly: Boolean, includeSabr: Boolean = false): WebDirectOutcome {
         val started = clock.nowMillis()
-        val result = try {
-            withTimeoutOrNull(WEB_DIRECT_BUDGET_MS) { requestWebDirect(videoId, locale) }
+        var result: ResolveResult? = null
+        var refusedByHost = false
+        val playable = try {
+            withTimeoutOrNull(WEB_DIRECT_BUDGET_MS) {
+                val answer = requestWebDirect(videoId, locale, includeSabr) ?: return@withTimeoutOrNull null
+                result = answer.result
+                val direct = answer.result as? ResolveResult.Playable ?: return@withTimeoutOrNull null
+                if (audioOnly && direct.media.audioOnly.isEmpty()) return@withTimeoutOrNull null
+                // When MWEB already returned an HD SABR offer above the 360p direct muxed stream,
+                // MediaPlanner will pick SABR (which uses its own visitor-bound PoToken), so paying a
+                // 300ms StreamProbe round trip on the unused 360p itag=18 URL adds pure cold-start lag.
+                val directHeight = MediaPlanner.availableHeights(direct.media.copy(sabr = null)).firstOrNull() ?: 0
+                if (!audioOnly && includeSabr && direct.media.sabr != null && direct.media.sabr.maxHeight > directHeight && directHeight < UPGRADE_FLOOR) {
+                    val fastMedia = if (webDirectTokenMode == WebTokenMode.VisitorBound) {
+                        val visitorPot = mintVisitorPot(answer.visitor)
+                        if (visitorPot != null) rebindPot(direct.media, visitorPot) else direct.media
+                    } else {
+                        direct.media
+                    }
+                    android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: fast-path sabr offer (${direct.media.sabr.maxHeight}p)")
+                    return@withTimeoutOrNull ResolveResult.Playable(fastMedia)
+                }
+                when (webDirectTokenMode) {
+                    WebTokenMode.VideoBound -> {
+                        android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: fast-path video-bound token")
+                        return@withTimeoutOrNull direct
+                    }
+                    WebTokenMode.VisitorBound -> {
+                        val visitorPot = mintVisitorPot(answer.visitor)
+                        if (visitorPot != null) {
+                            android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: fast-path visitor-bound token")
+                            return@withTimeoutOrNull ResolveResult.Playable(rebindPot(direct.media, visitorPot))
+                        }
+                    }
+                    null -> Unit
+                }
+                kotlinx.coroutines.coroutineScope {
+                    val videoProbe = async { isServed(direct.media, audioOnly) }
+                    val visitorCandidate = async {
+                        val vPot = mintVisitorPot(answer.visitor) ?: return@async null
+                        val rebound = rebindPot(direct.media, vPot)
+                        if (isServed(rebound, audioOnly)) rebound else null
+                    }
+                    val videoFirst = select<Boolean> {
+                        videoProbe.onAwait { true }
+                        visitorCandidate.onAwait { false }
+                    }
+                    if (videoFirst) {
+                        if (videoProbe.await()) {
+                            visitorCandidate.cancel()
+                            setWebTokenMode(WebTokenMode.VideoBound)
+                            android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: accepted video-bound token")
+                            direct
+                        } else {
+                            visitorCandidate.await()?.let { rebound ->
+                                setWebTokenMode(WebTokenMode.VisitorBound)
+                                android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: accepted visitor-bound token")
+                                ResolveResult.Playable(rebound)
+                            } ?: run {
+                                refusedByHost = true
+                                null
+                            }
+                        }
+                    } else {
+                        val rebound = visitorCandidate.await()
+                        if (rebound != null) {
+                            videoProbe.cancel()
+                            setWebTokenMode(WebTokenMode.VisitorBound)
+                            android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: accepted visitor-bound token")
+                            ResolveResult.Playable(rebound)
+                        } else if (videoProbe.await()) {
+                            setWebTokenMode(WebTokenMode.VideoBound)
+                            android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: accepted video-bound token")
+                            direct
+                        } else {
+                            refusedByHost = true
+                            null
+                        }
+                    }
+                }
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             null
         }
-        val playable = result as? ResolveResult.Playable
         if (playable == null) {
-            android.util.Log.w("Resolver", "$videoId $WEB_DIRECT_CLIENT: ${(result as? ResolveResult.Blocked)?.failure ?: "unavailable"} after ${clock.nowMillis() - started}ms")
-            return null
+            android.util.Log.w("Resolver", "$videoId $WEB_DIRECT_CLIENT: ${(result as? ResolveResult.Blocked)?.failure ?: if (refusedByHost) "refused by host" else "unavailable"} after ${clock.nowMillis() - started}ms")
+            if (refusedByHost) {
+                gates.reportRefused(WEB_DIRECT_CLIENT)
+                return WebDirectOutcome.Refused
+            }
+            return WebDirectOutcome.Unavailable
         }
+        gates.reportSuccess(WEB_DIRECT_CLIENT)
         android.util.Log.i("Resolver", "$videoId $WEB_DIRECT_CLIENT: playable +${clock.nowMillis() - started}ms")
-        return playable
+        return WebDirectOutcome.Playable(playable)
     }
 
-    private suspend fun requestWebDirect(videoId: String, locale: ContentLocale): ResolveResult? {
+    private data class StampedSource(val sts: Int, val fromRemote: Boolean)
+
+    private suspend fun resolveSignatureTimestamp(): StampedSource? {
+        val local = try {
+            withTimeoutOrNull(SIGNATURE_TIMESTAMP_WAIT_MS) { CipherDeobfuscator.ensureSignatureTimestamp() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (local != null) return StampedSource(local, fromRemote = false)
+        val remote = try {
+            withTimeoutOrNull(SIGNATURE_TIMESTAMP_WAIT_MS) { PipePipeNsigDecoder.signatureTimestamp() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        return remote?.let { StampedSource(it, fromRemote = true) }
+    }
+
+    private data class WebAnswer(val result: ResolveResult, val visitor: String)
+
+    private suspend fun requestWebDirect(videoId: String, locale: ContentLocale, includeSabr: Boolean = false): WebAnswer? {
         val minter = poTokens ?: return null
-        val profile = SABR_PROFILES.first { it.name == WEB_DIRECT_CLIENT }
-        val visitor = webVisitorData(profile, locale) ?: return null
-        val pot = withTimeoutOrNull(POT_WAIT_MS) { minter.mint(videoId) } ?: return null
-        val streamPot = BotGuardCodec.visitorId(visitor)?.let { id -> withTimeoutOrNull(POT_WAIT_MS) { minter.mint(id) } } ?: return null
-        val sts = withTimeoutOrNull(SIGNATURE_TIMESTAMP_WAIT_MS) { PipePipeNsigDecoder.signatureTimestamp() } ?: return null
-        android.util.Log.d("Resolver", "$videoId $WEB_DIRECT_CLIENT: pot player=${pot.length} stream=${streamPot.length} visitor=${BotGuardCodec.visitorId(visitor)}")
-        val response = client.post(
-            "player", playerBody(videoId, null, false, pot, sts), locale, null,
-            skipLoggedOutCheck = true, profile = profile, visitorOverride = visitor,
-        )
-        return parse(FormatSolver.solve(response.root), videoId, WEB_DIRECT_CLIENT, profile.userAgent, null, streamPot)
+        val profile = liveProfile(SABR_PROFILES.first { it.name == WEB_DIRECT_CLIENT })
+        return kotlinx.coroutines.coroutineScope {
+            val visitorDeferred = async { webVisitorData(profile, locale) }
+            val potDeferred = async { withTimeoutOrNull(POT_WAIT_MS) { minter.mint(videoId) } }
+            val stsDeferred = async { resolveSignatureTimestamp() }
+            val warm = async { CipherDeobfuscator.warmUp() }
+            val visitor = visitorDeferred.await()
+            val pot = if (visitor != null) potDeferred.await() else null
+            val stamped = if (visitor != null && pot != null) stsDeferred.await() else null
+            if (visitor == null || pot == null || stamped == null) {
+                visitorDeferred.cancel()
+                potDeferred.cancel()
+                stsDeferred.cancel()
+                warm.cancel()
+                return@coroutineScope null
+            }
+            val cpn = randomToken(16)
+            val response = client.post(
+                "player", playerBody(videoId, cpn, false, pot, stamped.sts), locale, null,
+                skipLoggedOutCheck = true, profile = profile, visitorOverride = visitor,
+            )
+            if (stamped.fromRemote) warm.cancel() else warm.await()
+            val parsed = parse(FormatSolver.solve(response.root, preferRemote = stamped.fromRemote), videoId, WEB_DIRECT_CLIENT, profile.userAgent, cpn, pot)
+            val enriched = if (includeSabr && parsed is ResolveResult.Playable &&
+                response.root.path("streamingData", "serverAbrStreamingUrl").str?.isNotEmpty() == true
+            ) {
+                val sessionPot = mintVisitorPot(visitor) ?: pot
+                val offer = extractSabrOffer(response.root, profile, visitor, sessionPot, cpn)
+                if (offer != null) ResolveResult.Playable(parsed.media.copy(sabr = offer)) else parsed
+            } else parsed
+            WebAnswer(enriched, visitor)
+        }
     }
 
     suspend fun alternateCaptions(videoId: String, locale: ContentLocale, excludeClient: String): ResolvedMedia? {
@@ -325,40 +808,75 @@ class StreamResolver(
         return fresh
     }
 
-    private suspend fun request(videoId: String, locale: ContentLocale, auth: RequestAuth?, profile: ClientProfile?): ResolveResult {
+    private data class ClientAnswer(val result: ResolveResult, val waitMs: Long)
+
+    private fun liveProfile(profile: ClientProfile): ClientProfile =
+        if (profile.name == "MWEB") profile.copy(userAgent = ClientUserAgents.mweb()) else profile
+
+    private suspend fun request(videoId: String, locale: ContentLocale, auth: RequestAuth?, profile: ClientProfile?, audioOnly: Boolean = false): ResolveResult? {
+        val answer = withTimeoutOrNull(profileTimeoutMs) { requestAnswer(videoId, locale, auth, profile) } ?: return null
+        val result = answer.result
+        if (result is ResolveResult.Playable && answer.waitMs > 0) {
+            return ResolveResult.Playable(result.media.copy(prerollDeadlineMs = clock.nowMillis() + answer.waitMs))
+        }
+        return result
+    }
+
+    private suspend fun requestAnswer(videoId: String, locale: ContentLocale, auth: RequestAuth?, rawProfile: ClientProfile?): ClientAnswer {
+        val profile = rawProfile?.let(::liveProfile)
         val native = profile?.nativeApp == true
         val cpn = if (native) randomToken(16) else null
-        val tokens = if (profile?.poToken == true) tokensFor(videoId, profile, locale) else null
-        val sts = if (profile?.signatureTimestamp == true) {
-            withTimeoutOrNull(SIGNATURE_TIMESTAMP_WAIT_MS) { PipePipeNsigDecoder.signatureTimestamp() }
-                ?: return ResolveResult.Blocked(PlaybackFailure.Unavailable, "no signature timestamp", profile.name)
-        } else null
+        val isEmbedded = profile?.name == "WEB_EMBEDDED_PLAYER"
+        val (tokens, embedConfig, stamped) = kotlinx.coroutines.coroutineScope {
+            val tokensDeferred = async {
+                if (profile?.poToken == true && profile.name in WEB_TOKEN_CLIENTS) tokensFor(videoId, profile, locale) else null
+            }
+            val embedDeferred = async {
+                if (isEmbedded) embedConfigs.fetch(videoId, locale) else null
+            }
+            val stsDeferred = async {
+                if (profile?.signatureTimestamp == true) resolveSignatureTimestamp() else null
+            }
+            val fetchedEmbed = embedDeferred.await()
+            val resolvedSts = stsDeferred.await() ?: fetchedEmbed?.signatureTimestamp?.let { StampedSource(it, fromRemote = false) }
+            Triple(tokensDeferred.await(), fetchedEmbed, resolvedSts)
+        }
+        if (profile?.signatureTimestamp == true && stamped == null) {
+            return ClientAnswer(ResolveResult.Blocked(PlaybackFailure.Unavailable, "no signature timestamp", profile.name), 0)
+        }
+        val sts = stamped?.sts
+        val body = playerBody(
+            videoId = videoId,
+            cpn = cpn,
+            native = native,
+            playerPot = tokens?.player,
+            sts = sts,
+            isEmbeddedPlayer = isEmbedded,
+            encryptedHostFlags = embedConfig?.encryptedHostFlags,
+        )
         val response = if (native && profile != null) {
             val ua = nativeUserAgent(profile, locale)
             val tuned = profile.copy(userAgent = ua)
             client.post(
-                "player", playerBody(videoId, cpn, native, tokens?.player, sts), locale, auth, skipLoggedOutCheck = true, profile = tuned,
+                "player", body, locale, auth, skipLoggedOutCheck = true, profile = tuned,
                 query = mapOf("t" to randomToken(12), "id" to videoId),
                 visitorOverride = tokens?.visitor ?: nativeVisitorData(tuned, locale),
             )
         } else {
             client.post(
-                "player", playerBody(videoId, cpn, native, tokens?.player, sts), locale, auth, skipLoggedOutCheck = true, profile = profile,
+                "player", body, locale, auth, skipLoggedOutCheck = true, profile = profile,
                 visitorOverride = tokens?.visitor,
             )
         }
         val name = profile?.name ?: client.clientConfig.clientName
         val ua = if (native && profile != null) nativeUserAgent(profile, locale) else profile?.userAgent ?: client.clientConfig.userAgent
-        val answeredAt = clock.nowMillis()
-        val root = if (profile?.solvesFormats == true) FormatSolver.solve(response.root) else response.root
+        val answeredAt = System.nanoTime()
+        val root = if (profile?.solvesFormats == true) FormatSolver.solve(response.root, preferRemote = stamped?.fromRemote == true) else response.root
         val result = parse(root, videoId, name, ua, cpn, tokens?.stream)
-        if (result is ResolveResult.Playable && profile?.solvesFormats == true) {
-            // An answer with a start ad is refused on every byte of the content until the ad window passes. The wait is
-            // bounded by that window but ends as soon as the host serves the first stream.
-            val boundMs = PrerollWait.of(root["adPlacements"] as? kotlinx.serialization.json.JsonArray) - (clock.nowMillis() - answeredAt)
-            if (boundMs > 0) awaitServed(result.media, boundMs)
-        }
-        return result
+        val waitMs = if (result is ResolveResult.Playable && profile?.solvesFormats == true) {
+            PrerollWait.of(root["adPlacements"] as? kotlinx.serialization.json.JsonArray) - (System.nanoTime() - answeredAt) / 1_000_000
+        } else 0L
+        return ClientAnswer(result, waitMs.coerceAtLeast(0))
     }
 
     private class RequestTokens(val visitor: String, val player: String?, val stream: String?)
@@ -370,15 +888,27 @@ class StreamResolver(
      */
     private suspend fun tokensFor(videoId: String, profile: ClientProfile, locale: ContentLocale): RequestTokens? {
         val minter = poTokens ?: return null
-        val visitor = nativeVisitorData(profile.copy(userAgent = nativeUserAgent(profile, locale)), locale) ?: return null
-        val visitorId = BotGuardCodec.visitorId(visitor) ?: return null
-        val player = withTimeoutOrNull(POT_WAIT_MS) { minter.mint(videoId) }
-        val stream = withTimeoutOrNull(POT_WAIT_MS) { minter.mint(visitorId) }
-        android.util.Log.d("Resolver", "$videoId ${profile.name}: pot player=${player != null} stream=${stream != null}")
-        return RequestTokens(visitor, player, stream)
+        val visitor = webVisitorData(profile, locale) ?: return null
+        return kotlinx.coroutines.coroutineScope {
+            val playerDef = async { withTimeoutOrNull(POT_WAIT_MS) { minter.mint(videoId) } }
+            val streamDef = async { mintVisitorPot(visitor) }
+            val player = playerDef.await()
+            val stream = streamDef.await()
+            android.util.Log.d("Resolver", "$videoId ${profile.name}: pot player=${player != null} stream=${stream != null}")
+            RequestTokens(visitor, player, stream)
+        }
     }
 
-    private fun playerBody(videoId: String, cpn: String?, native: Boolean, playerPot: String?, sts: Int? = null, reloadToken: String? = null) = buildJsonObject {
+    private fun playerBody(
+        videoId: String,
+        cpn: String?,
+        native: Boolean,
+        playerPot: String?,
+        sts: Int? = null,
+        reloadToken: String? = null,
+        isEmbeddedPlayer: Boolean = false,
+        encryptedHostFlags: String? = null,
+    ) = buildJsonObject {
         put("videoId", videoId)
         if (cpn != null) put("cpn", cpn)
         put("contentCheckOk", true)
@@ -387,7 +917,12 @@ class StreamResolver(
             put("playbackContext", buildJsonObject {
                 put("contentPlaybackContext", buildJsonObject {
                     put("html5Preference", "HTML5_PREF_WANTS")
+                    put("referer", if (isEmbeddedPlayer) "https://www.youtube.com/embed/$videoId" else "https://www.youtube.com/watch?v=$videoId")
+                    put("vis", 0)
+                    put("splay", false)
+                    put("lactMilliseconds", "-1")
                     if (sts != null) put("signatureTimestamp", sts)
+                    if (encryptedHostFlags != null) put("encryptedHostFlags", encryptedHostFlags)
                 })
                 if (reloadToken != null) {
                     put("reloadPlaybackContext", buildJsonObject {
@@ -395,6 +930,11 @@ class StreamResolver(
                     })
                 }
             })
+            if (isEmbeddedPlayer) {
+                put("thirdParty", buildJsonObject {
+                    put("embedUrl", "https://www.youtube.com/embed/$videoId")
+                })
+            }
         }
         if (playerPot != null) {
             put("serviceIntegrityDimensions", buildJsonObject { put("poToken", playerPot) })
@@ -417,13 +957,25 @@ class StreamResolver(
         clientNameId: Int = MWEB_NAME_ID,
     ): SabrOffer? {
         val minter = poTokens ?: return null
-        val profile = SABR_PROFILES.firstOrNull { it.nameId == clientNameId.toString() } ?: SABR_PROFILES.first()
-        val visitor = webVisitorData(profile, locale) ?: return null
-        val pot = withTimeoutOrNull(POT_WAIT_MS) { minter.mint(videoId) } ?: return null
-        val sts = withTimeoutOrNull(SIGNATURE_TIMESTAMP_WAIT_MS) { CipherDeobfuscator.ensureSignatureTimestamp() }
+        val profile = liveProfile(SABR_PROFILES.firstOrNull { it.nameId == clientNameId.toString() } ?: SABR_PROFILES.first())
+        val prep = kotlinx.coroutines.coroutineScope {
+            val visitorDef = async { webVisitorData(profile, locale) }
+            val potDef = async { withTimeoutOrNull(POT_WAIT_MS) { minter.mint(videoId) } }
+            val stsDef = async { resolveSignatureTimestamp()?.sts }
+            val v = visitorDef.await()
+            val p = if (v != null) potDef.await() else null
+            if (v == null || p == null) {
+                visitorDef.cancel()
+                potDef.cancel()
+                stsDef.cancel()
+                return@coroutineScope null
+            }
+            Triple(v, p, stsDef.await())
+        } ?: return null
+        val (visitor, pot, sts) = prep
         val sessionCpn = cpn ?: randomToken(16)
         // The streaming host binds its token to the visitor, the player endpoint binds its to the video.
-        val sessionPot = BotGuardCodec.visitorId(visitor)?.let { id -> withTimeoutOrNull(POT_WAIT_MS) { minter.mint(id) } } ?: pot
+        val sessionPot = mintVisitorPot(visitor) ?: pot
         val response = try {
             withTimeoutOrNull(WEB_PLAYER_TIMEOUT_MS) {
                 client.post(
@@ -437,6 +989,16 @@ class StreamResolver(
             null
         } ?: return null
         val root = response.root
+        return extractSabrOffer(root, profile, visitor, sessionPot, sessionCpn)
+    }
+
+    private suspend fun extractSabrOffer(
+        root: JsonObject,
+        profile: ClientProfile,
+        visitor: String,
+        sessionPot: String,
+        sessionCpn: String,
+    ): SabrOffer? {
         if (root.path("playabilityStatus", "status").str != "OK") return null
         val streaming = root.at("streamingData") ?: return null
         val rawUrl = streaming.at("serverAbrStreamingUrl").str?.takeIf { it.isNotEmpty() } ?: return null
@@ -495,37 +1057,15 @@ class StreamResolver(
 
     /** The stream host refused a token it was given; the next attempt must attest again. */
     fun reportTokenRejected() {
+        resolvedCache.clear()
+        setWebTokenMode(null)
+        cachedVisitorPot = null
         poTokens?.invalidate()
     }
 
-    /** Polls the first video stream with a one-byte range until it is served or [maxMs] has passed. */
-    private suspend fun awaitServed(media: ResolvedMedia, maxMs: Long) {
-        val url = (media.videoOnly + media.muxed).firstOrNull()?.url ?: media.audioOnly.firstOrNull()?.url
-        if (url == null) {
-            kotlinx.coroutines.delay(maxMs)
-            return
-        }
-        val deadline = clock.nowMillis() + maxMs
-        val http = CipherHttp.get()
-        var attempt = 0
-        while (true) {
-            val served = try {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    val probe = okhttp3.Request.Builder()
-                        .url(url + "&rn=${attempt++}&range=0-1")
-                        .post(byteArrayOf(0x78, 0).toRequestBody())
-                        .header("User-Agent", media.userAgent)
-                        .build()
-                    http.newCall(probe).execute().use { it.isSuccessful }
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                false
-            }
-            if (served || clock.nowMillis() >= deadline) return
-            kotlinx.coroutines.delay(PROBE_INTERVAL_MS)
-        }
+    private suspend fun isServed(media: ResolvedMedia, audioOnly: Boolean = false): Boolean {
+        val url = (if (audioOnly) media.audioOnly else media.videoOnly + media.muxed + media.audioOnly).firstOrNull()?.url ?: return !audioOnly
+        return streamProbe.isServed(url, media.userAgent)
     }
 
     private fun nativeUserAgent(profile: ClientProfile, locale: ContentLocale): String =
@@ -579,6 +1119,10 @@ class StreamResolver(
                 audioSampleRate = f.at("audioSampleRate").str?.toIntOrNull(),
                 audioChannels = f.at("audioChannels").int,
                 isDrc = f.at("isDrc").bool == true || f.at("xtags").str?.contains("drc") == true,
+                initStart = f.path("initRange", "start").str?.toLongOrNull(),
+                initEnd = f.path("initRange", "end").str?.toLongOrNull(),
+                indexStart = f.path("indexRange", "start").str?.toLongOrNull(),
+                indexEnd = f.path("indexRange", "end").str?.toLongOrNull(),
             )
         }
         val muxed = parseFormats("formats")
@@ -620,6 +1164,7 @@ class StreamResolver(
                 audioOnly = adaptive.filter { it.isAudio },
                 captions = captions,
                 captionTranslations = captionTranslations,
+                storyboard = Storyboard.parse(root.path("storyboards", "playerStoryboardSpecRenderer", "spec").str),
                 expiresAtMillis = expires,
                 loudnessDb = root.path("playerConfig", "audioConfig", "loudnessDb")?.toString()?.toDoubleOrNull(),
                 clientName = clientName,
@@ -627,15 +1172,18 @@ class StreamResolver(
                 skippedCipherFormats = skipped,
                 publishedAt = root.path("microformat", "playerMicroformatRenderer", "publishDate").str
                     ?: root.path("microformat", "playerMicroformatRenderer", "uploadDate").str,
+                channelId = details.at("channelId").str,
             ),
         )
     }
 
     companion object {
         private const val VISITOR_TTL_MS = 60L * 60 * 1000
+        private const val VISITOR_POT_TTL_MS = 45L * 60 * 1000
         const val PROFILE_TIMEOUT_MS = 7_000L
         const val FALLBACK_TIMEOUT_MS = 12_000L
         private const val POT_WAIT_MS = 3_000L
+        private const val KIDS_PREROLL_RACE_GRACE_MS = 1_200L
         private const val WEB_PLAYER_TIMEOUT_MS = 10_000L
         private const val MWEB_NAME_ID = 2
 
@@ -651,6 +1199,7 @@ class StreamResolver(
                 userAgent = ClientUserAgents.MWEB,
                 platform = "MOBILE",
                 signatureTimestamp = true,
+                extraHeaders = mapOf("X-Goog-Api-Format-Version" to "1", "Referer" to "https://www.youtube.com/"),
                 extras = mapOf("utcOffsetMinutes" to JsonPrimitive(0)),
             ),
             ClientProfile(
@@ -660,18 +1209,12 @@ class StreamResolver(
                 userAgent = ClientUserAgents.WEB,
                 platform = "DESKTOP",
                 signatureTimestamp = true,
+                extraHeaders = mapOf("X-Goog-Api-Format-Version" to "1", "Referer" to "https://www.youtube.com/"),
                 extras = mapOf("utcOffsetMinutes" to JsonPrimitive(0)),
             ),
         )
         const val UPGRADE_FLOOR = 720
-        private const val PROBE_INTERVAL_MS = 250L
-
-        /**
-         * SABR sessions open but the streaming host keeps them at "attestation pending" and serves no media for the
-         * token this app can mint, so offering them only costs time before the next client. The engine stays in the
-         * tree; flip this when a token the host trusts is available.
-         */
-        const val SABR_ENABLED = false
+        const val SABR_ENABLED = true
         private const val SABR_LAST_RESORT_MS = 12_000L
 
         /** Kids and label videos go to the web player before the TV client; see [webDirect]. */
@@ -679,6 +1222,7 @@ class StreamResolver(
         private const val WEB_DIRECT_BUDGET_MS = 4_000L
         const val UPGRADE_BUDGET_MS = 3_000L
         private val VISITOR_WALLED_CLIENTS = setOf("VISIONOS", "ANDROID_VR")
+        private val WEB_TOKEN_CLIENTS = setOf("WEB", "MWEB", "WEB_REMIX", "WEB_CREATOR", "WEB_EMBEDDED_PLAYER")
         private const val SIGNATURE_TIMESTAMP_WAIT_MS = 4_000L
 
         /** The name the fallback extractor stamps on its media, so a failed one can be skipped on the next load. */
@@ -715,8 +1259,8 @@ class StreamResolver(
         }
 
         /**
-         * Token-free VISIONOS first, then the clients whose proof of origin the app can mint (IOS, ANDROID). ANDROID_VR comes
-         * last: unattested, it is the client the stream host cuts off about a minute in.
+         * Native fallback clients cannot use this app's web BotGuard token. They remain unattested,
+         * below the TV and web paths that can serve the complete video.
          */
         private fun vrProfile(version: String, osVersion: String, model: String, userAgent: String) = ClientProfile(
             name = "ANDROID_VR",
@@ -769,8 +1313,35 @@ class StreamResolver(
                 ),
             ),
             ClientProfile(
-                name = "IOS",
+                name = "WEB_EMBEDDED_PLAYER",
+                version = "1.20260710.01.00",
+                nameId = "56",
+                userAgent = ClientUserAgents.WEB,
+                signatureTimestamp = true,
+                solvesFormats = true,
+                extraHeaders = mapOf(
+                    "X-Goog-Api-Format-Version" to "1",
+                    "Origin" to "https://www.youtube.com",
+                    "Referer" to "https://www.youtube.com/",
+                ),
+                extras = mapOf("utcOffsetMinutes" to JsonPrimitive(0)),
+            ),
+            ClientProfile(
+                name = "WEB_CREATOR",
+                version = "1.20260710.01.00",
+                nameId = "62",
+                userAgent = ClientUserAgents.WEB,
+                signatureTimestamp = true,
+                solvesFormats = true,
                 poToken = true,
+                extraHeaders = mapOf(
+                    "X-Goog-Api-Format-Version" to "1",
+                    "Referer" to "https://www.youtube.com/",
+                ),
+                extras = mapOf("utcOffsetMinutes" to JsonPrimitive(0)),
+            ),
+            ClientProfile(
+                name = "IOS",
                 version = "20.10.4",
                 nameId = "5",
                 userAgent = ClientUserAgents.IOS,
@@ -783,7 +1354,6 @@ class StreamResolver(
             ),
             ClientProfile(
                 name = "ANDROID",
-                poToken = true,
                 version = "20.10.38",
                 nameId = "3",
                 userAgent = ClientUserAgents.ANDROID,

@@ -39,6 +39,7 @@ data class SabrSegment(
     val durationMs: Long,
     val sequenceNumber: Int,
     val data: ByteArray,
+    val isInitSegment: Boolean = false,
 )
 
 sealed class SabrEvent {
@@ -89,7 +90,9 @@ class SabrStreamController(
         private const val TAG = "SabrStreamCtrl"
         private const val READ_BUFFER_SIZE = 16384
         private const val MAX_MEDIALESS_RESPONSES = 3
+        private const val MAX_PENDING_MEDIALESS_RESPONSES = 2
         private const val NEAR_END_TOLERANCE_MS = 2_000L
+        private const val HEALTHY_BUFFER_MS = 5_000L
 
         /**
          * Appends the GVS session query params the SABR server expects: `alr=yes` and `cpn` (content-playback nonce) are added
@@ -157,10 +160,18 @@ class SabrStreamController(
     private var aborted = false
 
     @Volatile
+    var lastResponseHadMedia: Boolean = false
+        private set
+
+    @Volatile
     private var sawMediaInResponse = false
+    @Volatile
+    private var sawAttestationPendingInResponse = false
     private var consecutiveMedialessResponses = 0
     private var attestationRetried = false
     private var malformedPartsInResponse = 0
+    @Volatile
+    private var endOfTrackEmitted = false
 
     // A RELOAD_PLAYER_RESPONSE is a control signal: the server stops serving media until we
     // re-fetch /player and resume on the fresh session. Those medialess responses must NOT count
@@ -174,7 +185,9 @@ class SabrStreamController(
         sessionState.requestSequence = 0
         consecutiveMedialessResponses = 0
         attestationRetried = false
+        endOfTrackEmitted = false
         sawMediaInResponse = false
+        sawAttestationPendingInResponse = false
         frameDecoder.reset()
 
         Log.d(
@@ -212,6 +225,7 @@ class SabrStreamController(
         consecutiveMedialessResponses = 0
         reloadPending = false
         sawMediaInResponse = false
+        sawAttestationPendingInResponse = false
         attestationRetried = false
     }
 
@@ -246,6 +260,7 @@ class SabrStreamController(
                         sessionState.requestSequence,
                     )
                 sawMediaInResponse = false
+                sawAttestationPendingInResponse = false
                 // The WEB GVS endpoint identifies the session from the URL params + cpn + the
                 // StreamerContext PoToken, not an X-Goog-Visitor-Id header.
                 val stream = dataSource.open(url, requestBody)
@@ -271,17 +286,47 @@ class SabrStreamController(
         }
     }
 
-    // Empty responses are legal (policy-only), but repeated ones while we still need
-    // media mean the session is wedged (e.g. stale buffered ranges) — escalate.
+    // Empty responses are legal (policy-only / server pacing while buffer is healthy),
+    // but repeated ones while we actually need media mean the session is wedged — escalate.
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private suspend fun trackMedialessResponses() {
+        lastResponseHadMedia = sawMediaInResponse
         if (sawMediaInResponse) {
             consecutiveMedialessResponses = 0
             return
         }
         if (reloadPending) return
-        if (isBufferedToEnd()) return
+        if (isBufferedToEnd()) {
+            if (!endOfTrackEmitted) {
+                endOfTrackEmitted = true
+                Log.d(TAG, "Buffered to end of track with empty follow-up — signaling EndOfTrack")
+                _events.emit(SabrEvent.EndOfTrack)
+            }
+            return
+        }
+        if (!sawAttestationPendingInResponse && bufferedAheadMs() >= HEALTHY_BUFFER_MS) {
+            consecutiveMedialessResponses = 0
+            return
+        }
         consecutiveMedialessResponses++
+        if (sawAttestationPendingInResponse) {
+            if (!attestationRetried) {
+                attestationRetried = true
+                Log.w(TAG, "Medialess attestation pending — triggering urgent PoToken refresh")
+                _events.emit(SabrEvent.AttestationNeeded(required = true))
+            }
+            if (consecutiveMedialessResponses >= MAX_PENDING_MEDIALESS_RESPONSES) {
+                Log.w(TAG, "No media in $consecutiveMedialessResponses consecutive attestation-pending responses — session wedged")
+                _events.emit(
+                    SabrEvent.Error(
+                        code = -3,
+                        message = "No media in $consecutiveMedialessResponses consecutive attestation-pending responses",
+                        recoverable = false,
+                    ),
+                )
+                return
+            }
+        }
         if (consecutiveMedialessResponses >= MAX_MEDIALESS_RESPONSES) {
             Log.w(TAG, "No media in $consecutiveMedialessResponses consecutive responses — session wedged")
             _events.emit(
@@ -292,6 +337,13 @@ class SabrStreamController(
                 ),
             )
         }
+    }
+
+    private fun bufferedAheadMs(): Long {
+        val audioEnd = sessionState.audioBufferedRanges.maxOfOrNull { it.startTimeMs + it.durationMs } ?: return 0L
+        if (sessionState.enabledTrackTypes == 1) return audioEnd - sessionState.playheadPositionMs
+        val videoEnd = sessionState.videoBufferedRanges.maxOfOrNull { it.startTimeMs + it.durationMs } ?: return 0L
+        return minOf(audioEnd, videoEnd) - sessionState.playheadPositionMs
     }
 
     private fun isBufferedToEnd(): Boolean {
@@ -488,10 +540,14 @@ class SabrStreamController(
                 durationMs = header.durationMs,
                 sequenceNumber = header.sequenceNumber,
                 data = data,
+                isInitSegment = header.isInitSegment,
             )
 
         // Init segments are not part of the media timeline — never report them as buffered
-        if (!header.isInitSegment) {
+        if (header.isInitSegment) {
+            sessionState.initializedFormats.add(header.itag)
+            sessionState.storeInitSegment(header.itag, data)
+        } else {
             val formatId = FormatId(header.itag, header.lmt)
             val range =
                 FormatBufferedRange(
@@ -534,7 +590,8 @@ class SabrStreamController(
         Log.d(
             TAG,
             "NextRequestPolicy: backoff=${policy.backoffTimeMs}ms, " +
-                "cookie=${policy.playbackCookie.size}B",
+                "readahead=${policy.targetAudioReadaheadMs}/${policy.targetVideoReadaheadMs}ms, " +
+                "maxGap=${policy.maxTimeSinceLastRequestMs}ms, cookie=${policy.playbackCookie.size}B",
         )
     }
 
@@ -583,6 +640,7 @@ class SabrStreamController(
         Log.d(TAG, "ProtectionStatus: status=${status.status}, maxRetries=${status.maxRetries}")
         when (status.status) {
             StreamProtectionStatus.STATUS_ATTESTATION_PENDING -> {
+                sawAttestationPendingInResponse = true
                 Log.w(TAG, "Stream protection: attestation pending (PoToken being verified)")
                 _events.emit(SabrEvent.AttestationNeeded(required = false))
             }
@@ -624,6 +682,8 @@ class SabrStreamController(
     }
 
     private suspend fun handleEndOfTrack() {
+        if (endOfTrackEmitted) return
+        endOfTrackEmitted = true
         Log.d(TAG, "End of track reached")
         _events.emit(SabrEvent.EndOfTrack)
     }

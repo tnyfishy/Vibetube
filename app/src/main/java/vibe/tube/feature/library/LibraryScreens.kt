@@ -22,14 +22,23 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MediumExtendedFloatingActionButton
+import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,7 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import vibe.tube.R
 import vibe.tube.data.db.PlaybackHistoryEntity
@@ -72,9 +81,17 @@ fun LibraryScreen(
     historyViewModel: MergedHistoryViewModel = hiltViewModel(),
 ) {
     val history by historyViewModel.entries.collectAsStateWithLifecycle()
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val cs = MaterialTheme.colorScheme
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0),
-        topBar = { TopAppBar(title = { Text(stringResource(R.string.nav_library)) }) },
+        topBar = {
+            MediumFlexibleTopAppBar(
+                title = { Text(stringResource(R.string.nav_library)) },
+                scrollBehavior = scrollBehavior,
+            )
+        },
     ) { inner ->
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
@@ -102,10 +119,10 @@ fun LibraryScreen(
             item(key = "history", span = { GridItemSpan(maxLineSpan) }) {
                 HistoryStrip(history, onSeeAll = onOpenLocalHistory)
             }
-            item { LibraryCard(VIcon.PlaylistPlay, R.string.library_playlists, onOpenPlaylists, enabled = !isGuest) }
-            item { LibraryCard(VIcon.ThumbUp, R.string.library_liked, onOpenLiked, enabled = !isGuest) }
-            item { LibraryCard(VIcon.Schedule, R.string.library_watch_later, onOpenWatchLater, enabled = !isGuest) }
-            item { LibraryCard(VIcon.Download, R.string.library_downloads, onOpenDownloads, enabled = true) }
+            item { LibraryCard(VIcon.PlaylistPlay, R.string.library_playlists, onOpenPlaylists, enabled = !isGuest, badgeContainer = cs.primaryContainer, badgeContent = cs.onPrimaryContainer) }
+            item { LibraryCard(VIcon.ThumbUp, R.string.library_liked, onOpenLiked, enabled = !isGuest, badgeContainer = cs.tertiaryContainer, badgeContent = cs.onTertiaryContainer) }
+            item { LibraryCard(VIcon.Schedule, R.string.library_watch_later, onOpenWatchLater, enabled = !isGuest, badgeContainer = cs.secondaryContainer, badgeContent = cs.onSecondaryContainer) }
+            item { LibraryCard(VIcon.Download, R.string.library_downloads, onOpenDownloads, enabled = true, badgeContainer = cs.primaryContainer, badgeContent = cs.onPrimaryContainer) }
         }
     }
 }
@@ -117,7 +134,7 @@ private fun HistoryStrip(entries: List<HistoryEntry>, onSeeAll: () -> Unit) {
             Modifier.fillMaxWidth(),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
         ) {
-            Text(stringResource(R.string.library_history), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.library_history), style = MaterialTheme.typography.titleMediumEmphasized, modifier = Modifier.weight(1f))
             if (entries.isNotEmpty()) {
                 TextButton(shapes = ButtonDefaults.shapes(), onClick = onSeeAll) { Text(stringResource(R.string.library_see_all)) }
             }
@@ -140,7 +157,7 @@ private fun HistoryStrip(entries: List<HistoryEntry>, onSeeAll: () -> Unit) {
                 contentPadding = PaddingValues(horizontal = Spacing.gutter),
                 horizontalArrangement = Arrangement.spacedBy(Spacing.md),
             ) {
-                items(entries.take(HISTORY_STRIP_LIMIT), key = { it.video.id }) { entry -> HistoryCard(entry.video) }
+                items(entries.take(HISTORY_STRIP_LIMIT), key = { it.video.id }, contentType = { "history_strip_card" }) { entry -> HistoryCard(entry.video) }
             }
         }
     }
@@ -184,12 +201,19 @@ private fun HistoryCard(video: VideoItem) {
 }
 
 @Composable
-private fun LibraryCard(icon: Int, title: Int, onClick: () -> Unit, enabled: Boolean) {
+private fun LibraryCard(
+    icon: Int,
+    title: Int,
+    onClick: () -> Unit,
+    enabled: Boolean,
+    badgeContainer: Color,
+    badgeContent: Color,
+) {
     Card(
         onClick = onClick,
         enabled = enabled,
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.extraLarge,
+        shape = MaterialTheme.shapes.largeIncreased,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -200,10 +224,23 @@ private fun LibraryCard(icon: Int, title: Int, onClick: () -> Unit, enabled: Boo
             Modifier.fillMaxWidth().padding(Spacing.lg),
             verticalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
-            VIconImage(icon, null)
+            Surface(
+                shape = CircleShape,
+                color = if (enabled) badgeContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                modifier = Modifier.size(44.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    VIconImage(
+                        icon,
+                        null,
+                        Modifier.size(22.dp),
+                        tint = if (enabled) badgeContent else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                    )
+                }
+            }
             Text(
                 stringResource(title),
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleMediumEmphasized,
                 minLines = 2,
                 maxLines = 2,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -225,20 +262,28 @@ private fun HistoryTabs(selected: Int, onSelect: (Int) -> Unit) {
 @Composable
 fun LocalHistoryScreen(onBack: () -> Unit, viewModel: MergedHistoryViewModel = hiltViewModel()) {
     val allEntries by viewModel.entries.collectAsStateWithLifecycle()
+    val accountState by viewModel.accountState.collectAsStateWithLifecycle()
     var tab by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableIntStateOf(0) }
-    val entries = remember(allEntries, tab) { allEntries.filter { it.video.looksLikeShort() == (tab == 1) } }
+    var selectedDay by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<Long?>(null) }
+    val selectedDate = selectedDay?.let(java.time.LocalDate::ofEpochDay)
+    val display = rememberHistoryDisplay(allEntries, selectedDate, tab == 1)
+    val count = display.items.size
     var confirmClear by remember { mutableStateOf(false) }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    androidx.compose.runtime.LaunchedEffect(listState, entries.size) {
+    androidx.compose.runtime.LaunchedEffect(tab, selectedDay) { listState.scrollToItem(0) }
+    androidx.compose.runtime.LaunchedEffect(listState, selectedDay) {
         androidx.compose.runtime.snapshotFlow {
             val info = listState.layoutInfo
-            (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 4
-        }.collect { if (it) viewModel.loadMore() }
+            info.totalItemsCount > 0 && info.visibleItemsInfo.isNotEmpty() &&
+                (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 4
+        }.collect { if (it && selectedDay == null) viewModel.loadMore() }
     }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             Column {
-                TopAppBar(
+                MediumFlexibleTopAppBar(
                     title = { Text(stringResource(R.string.library_history)) },
                     navigationIcon = { TooltipIconButton(VIcon.ArrowBack, stringResource(R.string.action_back), onBack) },
                     actions = {
@@ -246,37 +291,38 @@ fun LocalHistoryScreen(onBack: () -> Unit, viewModel: MergedHistoryViewModel = h
                             TooltipIconButton(VIcon.DeleteSweep, stringResource(R.string.action_clear_device_history), { confirmClear = true })
                         }
                     },
+                    scrollBehavior = scrollBehavior,
                 )
                 HistoryTabs(tab) { tab = it }
+                HistoryDateFilter(count, selectedDate) { selectedDay = it?.toEpochDay() }
+                HistoryDateSearch(selectedDate, accountState, viewModel::loadMore, viewModel::refresh,
+                    viewModel::loadMoreWhile, display.source !== allEntries)
             }
         },
     ) { inner ->
         Column(Modifier.fillMaxSize().padding(inner)) {
-            if (entries.isEmpty()) {
-                StateMessage(VIcon.History, stringResource(R.string.local_history_empty_title), stringResource(R.string.local_history_empty_body))
+            if (display.items.isEmpty()) {
+                StateMessage(VIcon.History,
+                    stringResource(if (selectedDate == null) R.string.local_history_empty_title
+                        else if (accountState.phase != vibe.tube.data.repo.FeedPhase.Idle || display.source !== allEntries) R.string.history_date_searching
+                        else R.string.history_date_empty),
+                    if (selectedDate != null && (accountState.phase != vibe.tube.data.repo.FeedPhase.Idle || display.source !== allEntries)) null
+                    else stringResource(if (selectedDate == null) R.string.local_history_empty_body else R.string.history_date_empty_body))
             } else {
-                Text(
-                    androidx.compose.ui.res.pluralStringResource(R.plurals.video_count, entries.size, entries.size),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = Spacing.gutter, vertical = Spacing.sm),
-                )
-                val dateLabels = historyDateLabels(entries)
-                LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = Spacing.gutter, vertical = Spacing.sm)) {
-                    entries.forEachIndexed { index, entry ->
-                        val label = dateLabels[index]
-                        if (index == 0 || label != dateLabels[index - 1]) {
-                            item(key = "date:$index:$label") { Text(label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(vertical = Spacing.md)) }
-                        }
-                        item(key = entry.video.id) {
-                        VideoRow(
-                            video = entry.video.copy(isShort = entry.video.looksLikeShort()),
-                            queue = listOf(entry.video),
-                            animateLaunch = false,
-                            extraMenu = if (entry.onDevice) {
-                                listOf(MenuEntry(stringResource(R.string.action_remove_from_device_history), VIcon.Delete, { viewModel.remove(entry.video.id) }))
-                            } else emptyList(),
-                        )
+                LazyColumn(state = listState, modifier = historyResultsFade(selectedDay, tab, display.videos.firstOrNull()?.id),
+                    contentPadding = PaddingValues(horizontal = Spacing.gutter, vertical = Spacing.sm)) {
+                    items(display.items, key = { it.entry.video.id }, contentType = { "history-video" }) { row ->
+                        val entry = row.entry
+                        Column {
+                            row.heading?.let { Text(it, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(vertical = Spacing.md)) }
+                            VideoRow(
+                                video = entry.video.copy(isShort = entry.video.looksLikeShort()),
+                                queue = listOf(entry.video),
+                                animateLaunch = false,
+                                extraMenu = if (entry.onDevice) {
+                                    listOf(MenuEntry(stringResource(R.string.action_remove_from_device_history), VIcon.Delete, { viewModel.remove(entry.video.id) }))
+                                } else emptyList(),
+                            )
                         }
                     }
                 }
@@ -300,35 +346,50 @@ fun LocalHistoryScreen(onBack: () -> Unit, viewModel: MergedHistoryViewModel = h
 @Composable
 fun YoutubeHistoryScreen(onBack: () -> Unit, onLogin: () -> Unit, viewModel: AccountHistoryViewModel = hiltViewModel()) {
     val state by viewModel.controller.state.collectAsStateWithLifecycle()
-    val hideShorts by viewModel.hideShorts.collectAsStateWithLifecycle()
     var tab by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableIntStateOf(0) }
-    val unknownDate = stringResource(R.string.history_unknown_date)
-    val tabFilter = remember(tab) { { item: vibe.tube.youtube.model.FeedItem -> (item is VideoItem && item.looksLikeShort()) == (tab == 1) } }
+    var selectedDay by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<Long?>(null) }
+    val selectedDate = selectedDay?.let(java.time.LocalDate::ofEpochDay)
+    val remoteEntries = remember(state.items) { state.items.filterIsInstance<VideoItem>().map {
+        HistoryEntry(it, onDevice = false, dateLabel = it.historyGroup)
+    } }
+    val display = rememberHistoryDisplay(remoteEntries, selectedDate, tab == 1)
+    val headingsById = remember(display.items) { display.items.associate { it.entry.video.id to it.heading } }
+    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    androidx.compose.runtime.LaunchedEffect(tab, selectedDay) { gridState.scrollToItem(0) }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             Column {
-                TopAppBar(
+                MediumFlexibleTopAppBar(
                     title = { Text(stringResource(R.string.library_youtube_history)) },
                     navigationIcon = { TooltipIconButton(VIcon.ArrowBack, stringResource(R.string.action_back), onBack) },
+                    scrollBehavior = scrollBehavior,
                 )
                 HistoryTabs(tab) { tab = it }
+                HistoryDateFilter(display.items.size, selectedDate) { selectedDay = it?.toEpochDay() }
+                HistoryDateSearch(selectedDate, state, viewModel::loadMore, viewModel::refresh,
+                    viewModel.controller::loadMoreWhile, display.source !== remoteEntries)
             }
         },
     ) { inner ->
         FeedContent(
-            state = state,
+            state = state.copy(items = display.videos),
+            modifier = historyResultsFade(selectedDay, tab, display.videos.firstOrNull()?.id),
+            gridState = gridState,
             hideShorts = false,
-            itemFilter = tabFilter,
             onRefresh = viewModel::refresh,
-            onLoadMore = viewModel::loadMore,
+            onLoadMore = { if (selectedDate == null) viewModel.loadMore() },
             onLogin = onLogin,
             contentPadding = inner,
             singleColumn = true,
-            groupTitle = { (it as? VideoItem)?.historyGroup ?: unknownDate },
-            emptyTitle = stringResource(R.string.youtube_history_empty_title),
-            emptyBody = stringResource(R.string.youtube_history_empty_body),
+            emptyTitle = stringResource(if (selectedDate == null) R.string.youtube_history_empty_title else R.string.history_date_empty),
+            emptyBody = stringResource(if (selectedDate == null) R.string.youtube_history_empty_body else R.string.history_date_empty_body),
         ) { item, queue ->
-            if (item is VideoItem) VideoRow(item.copy(isShort = item.looksLikeShort()), queue, animateLaunch = false) else FeedItemContent(item, queue)
+            if (item is VideoItem) Column {
+                headingsById[item.id]?.let { Text(it, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(vertical = Spacing.md)) }
+                VideoRow(item.copy(isShort = item.looksLikeShort()), queue, animateLaunch = false)
+            } else FeedItemContent(item, queue)
         }
     }
 }
@@ -343,18 +404,23 @@ fun PlaylistsScreen(
 ) {
     val state by viewModel.controller.state.collectAsStateWithLifecycle()
     var creating by remember { mutableStateOf(false) }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            MediumFlexibleTopAppBar(
                 title = { Text(stringResource(R.string.library_playlists)) },
                 navigationIcon = { TooltipIconButton(VIcon.ArrowBack, stringResource(R.string.action_back), onBack) },
+                scrollBehavior = scrollBehavior,
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
+            MediumExtendedFloatingActionButton(
                 onClick = { creating = true },
+                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                 icon = { VIconImage(VIcon.Add, null) },
-                text = { Text(stringResource(R.string.playlist_create)) },
+                text = { Text(stringResource(R.string.playlist_create), style = MaterialTheme.typography.titleSmallEmphasized) },
             )
         },
     ) { inner ->
@@ -377,27 +443,5 @@ fun PlaylistsScreen(
                 createViewModel.create(title, privacy) { viewModel.refresh() }
             },
         )
-    }
-}
-
-@Composable
-private fun historyDateLabels(entries: List<HistoryEntry>): List<String> {
-    val unknown = stringResource(R.string.history_unknown_date)
-    val todayLabel = stringResource(R.string.history_today)
-    val yesterdayLabel = stringResource(R.string.history_yesterday)
-    val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
-    val today = java.time.LocalDate.now()
-    return remember(entries, locale, today, unknown, todayLabel, yesterdayLabel) {
-        val zone = java.time.ZoneId.systemDefault()
-        val formatter = java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM).withLocale(locale)
-        entries.map { entry ->
-            entry.watchedAt?.let { timestamp ->
-                when (val date = java.time.Instant.ofEpochMilli(timestamp).atZone(zone).toLocalDate()) {
-                    today -> todayLabel
-                    today.minusDays(1) -> yesterdayLabel
-                    else -> date.format(formatter)
-                }
-            } ?: entry.dateLabel ?: unknown
-        }
     }
 }

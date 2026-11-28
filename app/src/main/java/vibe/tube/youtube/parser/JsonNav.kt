@@ -38,7 +38,7 @@ fun JsonElement?.textOf(): String? {
         is JsonObject -> {
             this["simpleText"].str
                 ?: this["content"].str
-                ?: this["runs"].arr?.joinToString("") { it.at("text").str.orEmpty() }?.takeIf { it.isNotEmpty() }
+                ?: this["runs"].arr?.joinToString("") { it.emojiRunText() }?.takeIf { it.isNotEmpty() }
                 ?: this["text"].textOf()
         }
         else -> null

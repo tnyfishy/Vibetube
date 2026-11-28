@@ -119,6 +119,13 @@ object NotificationsParser {
                 openComments = commentInteraction,
             )
         }
-        return NotificationTarget.fromBrowseId(r.firstObject("browseEndpoint").at("browseId").str) ?: fromUrl
+        val browse = r.firstObject("browseEndpoint")
+        if (browse.at("browseId").str == PostParser.DETAIL_BROWSE_ID) {
+            // A post notification opens the post itself; its browse params skip a lookup by id.
+            val postId = (fromUrl as? NotificationTarget.Post)?.postId
+                ?: browse.at("canonicalBaseUrl").str?.substringAfter("/post/", "")?.takeIf { it.isNotBlank() }
+            if (postId != null) return NotificationTarget.Post(postId, browse.at("params").str)
+        }
+        return NotificationTarget.fromBrowseId(browse.at("browseId").str) ?: fromUrl
     }
 }

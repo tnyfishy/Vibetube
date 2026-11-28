@@ -82,6 +82,7 @@ object WatchParser {
         val autoplay = results.path("autoplay", "autoplay", "sets").at(0).path("autoplayVideo")
             .firstObject("watchEndpoint").at("videoId").str
 
+        val liveChat = LiveChatParser.extractWatchLiveChat(root)
         return WatchInfo(
             videoId = videoId,
             title = title,
@@ -102,6 +103,9 @@ object WatchParser {
             autoplayVideoId = autoplay,
             chapters = chapters(root),
             descriptionLinks = (secondaryInfo.at("attributedDescription") ?: secondaryInfo.at("description")).textLinks(),
+            liveChatToken = liveChat.token,
+            liveChatFilters = liveChat.filters,
+            liveChatIsReplay = liveChat.isReplay,
         )
     }
 
@@ -115,14 +119,14 @@ object WatchParser {
                 val chapter = node.at("chapterRenderer") ?: return@mapNotNull null
                 val title = chapter.at("title").textOf()?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                 val start = millis(chapter.at("timeRangeStartMillis")) ?: return@mapNotNull null
-                vibe.tube.youtube.model.VideoChapter(start, title)
+                vibe.tube.youtube.model.VideoChapter(start, title, ItemParsers.thumbs(chapter.at("thumbnail")))
             }
         val chapters = fromBar.ifEmpty {
             root.firstObject("macroMarkersListRenderer").at("contents").list().mapNotNull { node ->
                 val item = node.at("macroMarkersListItemRenderer") ?: return@mapNotNull null
                 val title = item.at("title").textOf()?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                 val seconds = item.path("onTap", "watchEndpoint", "startTimeSeconds").let(::millis) ?: return@mapNotNull null
-                vibe.tube.youtube.model.VideoChapter(seconds * 1000L, title)
+                vibe.tube.youtube.model.VideoChapter(seconds * 1000L, title, ItemParsers.thumbs(item.at("thumbnail")))
             }
         }
         return chapters.distinctBy { it.startMs }.sortedBy { it.startMs }

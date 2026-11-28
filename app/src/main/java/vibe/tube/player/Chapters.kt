@@ -1,6 +1,6 @@
 package vibe.tube.player
 
-data class Chapter(val startMs: Long, val title: String)
+data class Chapter(val startMs: Long, val title: String, val thumbnails: List<vibe.tube.youtube.model.Thumb> = emptyList())
 
 object Chapters {
                                                                                                         
@@ -10,8 +10,11 @@ object Chapters {
     private val trimEdges = Regex("""^[\s•▶►\-–—*#>.:|]+|[\s•▶►\-–—*#>:|]+$""")
 
     fun of(marked: List<vibe.tube.youtube.model.VideoChapter>, description: String?, durationMs: Long = 0L): List<Chapter> {
-        val fromMarkers = marked.map { Chapter(it.startMs, it.title) }.filter { durationMs <= 0 || it.startMs < durationMs }
-        return if (fromMarkers.size >= 2) fromMarkers else parse(description, durationMs)
+        val fromMarkers = marked.map { Chapter(it.startMs, it.title, it.thumbnails) }.filter { durationMs <= 0 || it.startMs < durationMs }
+        if (fromMarkers.size >= 2) return fromMarkers
+        // Chapters read from the description borrow the frame YouTube marked at the same start, where there is one.
+        val frames = marked.associate { it.startMs to it.thumbnails }
+        return parse(description, durationMs).map { c -> frames[c.startMs]?.let { c.copy(thumbnails = it) } ?: c }
     }
 
     fun parse(description: String?, durationMs: Long = 0L): List<Chapter> {

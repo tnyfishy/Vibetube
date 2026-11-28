@@ -73,7 +73,11 @@ $env:ANDROID_HOME = $sdkRoot
 $env:ANDROID_SDK_ROOT = $sdkRoot
 $env:Path = "$javaHome\bin;$sdkRoot\platform-tools;$env:Path"
 $adb = Join-Path $sdkRoot 'platform-tools\adb.exe'
-$packageName = 'vibe.tube.test'
+# Reuse the locally configured ADB when the SDK copy needs a replacement.
+$localAdbSetting = Get-Content -LiteralPath "$projectRoot\local.properties" -ErrorAction SilentlyContinue |
+    Where-Object { $_ -match '^vibetube\.adb=' } | Select-Object -Last 1
+if ($localAdbSetting) { $adb = ($localAdbSetting -split '=', 2)[1].Trim() }
+$packageName = 'com.vibetube.test'
 
 function Invoke-Adb {
     & $adb -s $script:Serial @args
@@ -109,7 +113,7 @@ if (!$BuildOnly) {
 
 function Deploy-App {
     $buildTask = if ($Release) { ':app:assembleRelease' } else { ':app:assembleDebug' }
-    & "$projectRoot\gradlew.bat" $buildTask -PvibetubeLocalTest=true --configuration-cache --console=plain
+    & "$projectRoot\gradlew.bat" $buildTask -PvibetubeLocalTest=true -PvibetubeAutoInstall=false --configuration-cache --console=plain
     if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE)." }
     if ($BuildOnly) { return }
     $apkRelative = if ($Release) { 'app\build\outputs\apk\release\app-release.apk' } else { 'app\build\outputs\apk\debug\app-debug.apk' }

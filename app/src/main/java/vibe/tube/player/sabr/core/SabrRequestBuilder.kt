@@ -21,18 +21,22 @@ object SabrRequestBuilder {
     ): ByteArray {
         state.requestSequence++
 
+        val audioOnly = state.enabledTrackTypes == 1
         val playheadMs = state.playheadPositionMs
-        val selectionUnacknowledged = state.initializedFormats.isEmpty()
         val selected =
             listOfNotNull(
                 state.selectedVideoFormatId.takeIf {
-                    state.selectedVideoItag > 0 && (selectionUnacknowledged || state.selectedVideoItag in state.initializedFormats)
+                    !audioOnly && state.selectedVideoItag > 0 && state.selectedVideoItag in state.initializedFormats
                 },
                 state.selectedAudioFormatId.takeIf {
-                    state.selectedAudioItag > 0 && (selectionUnacknowledged || state.selectedAudioItag in state.initializedFormats)
+                    state.selectedAudioItag > 0 && state.selectedAudioItag in state.initializedFormats
                 },
             )
-        val buffered = if (isInitial) emptyList() else (state.videoBufferedRanges + state.audioBufferedRanges)
+        val buffered = when {
+            isInitial -> emptyList()
+            audioOnly -> state.audioBufferedRanges
+            else -> state.videoBufferedRanges + state.audioBufferedRanges
+        }
         val timeSinceSeekMs =
             if (state.lastSeekAtMs > 0) {
                 (System.currentTimeMillis() - state.lastSeekAtMs).coerceAtLeast(0)
@@ -80,7 +84,7 @@ object SabrRequestBuilder {
                 playerTimeMs = playheadMs,
                 videoPlaybackUstreamerConfig = state.ustreamerConfig,
                 preferredAudioFormatIds = listOfNotNull(state.selectedAudioFormatId.takeIf { state.selectedAudioItag > 0 }),
-                preferredVideoFormatIds = listOfNotNull(state.selectedVideoFormatId.takeIf { state.selectedVideoItag > 0 }),
+                preferredVideoFormatIds = listOfNotNull(state.selectedVideoFormatId.takeIf { !audioOnly && state.selectedVideoItag > 0 }),
                 streamerContext =
                     StreamerContext(
                         clientInfo =

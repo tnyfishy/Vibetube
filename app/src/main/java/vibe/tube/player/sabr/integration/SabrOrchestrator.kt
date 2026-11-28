@@ -26,13 +26,30 @@ class SabrOrchestrator(
         private const val MAX_FOLLOW_UP_ERRORS = 5
         private const val POLL_INTERVAL_MS = 250L
         private const val DEFAULT_MAX_REQUEST_GAP_MS = 8_000L
+        private const val MIN_HEARTBEAT_GAP_MS = 4_000L
+        private const val HEALTHY_BUFFER_BACKOFF_MS = 1_500L
+        private const val MAX_HEALTHY_BUFFER_BACKOFF_MS = 4_000L
+        private const val HEALTHY_BUFFER_MS = 5_000L
         private const val MIN_TARGET_READAHEAD_MS = 5_000L
         private const val URL_EXPIRY_MARGIN_MS = 60_000L
         private const val MAX_PLAYER_RESPONSE_RELOADS = 2
+        private const val MAX_PENDING_AUDIO_SEGMENTS = 4
     }
 
     val audioBuffer = SabrSegmentBuffer()
     val videoBuffer = SabrSegmentBuffer()
+
+    /**
+     * Timeline anchor (ms) of the first media segment delivered by a resumed/seeked SABR session.
+     * Container timestamps are shifted by `-baseOffsetMs` so ExoPlayer plays immediately from `0`,
+     * and the UI/playhead adds `baseOffsetMs` back.
+     */
+    @Volatile
+    var baseOffsetMs: Long = controller.sessionState.playheadPositionMs.coerceAtLeast(0L)
+        private set
+
+    private var baseOffsetAnchored: Boolean = controller.sessionState.playheadPositionMs <= 0L
+    private val pendingAudioSegments = mutableListOf<Pair<Long, ByteArray>>()
 
     private var scope: CoroutineScope? = null
     private var eventCollectorJob: Job? = null
@@ -64,6 +81,7 @@ class SabrOrchestrator(
     var onFormatInitialized: ((FormatInitializationMetadata) -> Unit)? = null
     var onError: ((Int, String, Boolean) -> Unit)? = null
     var onEndOfTrack: (() -> Unit)? = null
+    var onBaseOffsetAnchored: ((Long) -> Unit)? = null
 
     fun start() {
         if (isRunning) return
@@ -71,6 +89,9 @@ class SabrOrchestrator(
         consecutiveErrors = 0
         audioInitReceived = false
         videoInitReceived = false
+        baseOffsetMs = controller.sessionState.playheadPositionMs.coerceAtLeast(0L)
+        baseOffsetAnchored = controller.sessionState.playheadPositionMs <= 0L
+        pendingAudioSegments.clear()
         audioBuffer.reset()
         videoBuffer.reset()
 
@@ -141,14 +162,41 @@ class SabrOrchestrator(
                 val segment = event.segment
                 consecutiveErrors = 0
                 if (segment.isAudio) {
-                    audioBuffer.appendSegment(segment.data)
+                    if (segment.isInitSegment || baseOffsetAnchored) {
+                        audioBuffer.appendSegment(segment.data)
+                    } else if (controller.sessionState.enabledTrackTypes == 1) {
+                        anchorAndFlushPendingAudio(segment.timeRangeStartMs)
+                        audioBuffer.appendSegment(segment.data)
+                    } else {
+                        pendingAudioSegments += segment.timeRangeStartMs to segment.data
+                        if (pendingAudioSegments.size >= MAX_PENDING_AUDIO_SEGMENTS) {
+                            val playhead = controller.sessionState.playheadPositionMs.coerceAtLeast(0L)
+                            val fallbackAnchor = pendingAudioSegments
+                                .map { it.first }
+                                .filter { it in 1L..playhead }
+                                .maxOrNull()
+                                ?: playhead.takeIf { it > 0L }
+                                ?: pendingAudioSegments.first().first
+                            anchorAndFlushPendingAudio(fallbackAnchor)
+                        }
+                    }
                 } else {
+                    if (controller.sessionState.enabledTrackTypes == 1) {
+                        return
+                    }
+                    if (!segment.isInitSegment && !baseOffsetAnchored) {
+                        anchorAndFlushPendingAudio(segment.timeRangeStartMs)
+                    }
                     videoBuffer.appendSegment(segment.data)
                 }
             }
 
             is SabrEvent.EndOfTrack -> {
                 Log.d(TAG, "End of track")
+                isRunning = false
+                if (!baseOffsetAnchored && pendingAudioSegments.isNotEmpty()) {
+                    anchorAndFlushPendingAudio(pendingAudioSegments.first().first)
+                }
                 audioBuffer.signalEndOfStream()
                 videoBuffer.signalEndOfStream()
                 onEndOfTrack?.invoke()
@@ -302,10 +350,32 @@ class SabrOrchestrator(
             }
     }
 
+    private fun anchorAndFlushPendingAudio(anchorMs: Long) {
+        val requestedStartMs = controller.sessionState.playheadPositionMs.coerceAtLeast(0L)
+        baseOffsetMs = when {
+            anchorMs > 0L -> anchorMs
+            requestedStartMs > 0L -> baseOffsetMs.coerceAtLeast(requestedStartMs)
+            else -> 0L
+        }
+        baseOffsetAnchored = true
+        if (pendingAudioSegments.isNotEmpty()) {
+            for ((_, bytes) in pendingAudioSegments) {
+                audioBuffer.appendSegment(bytes)
+            }
+            pendingAudioSegments.clear()
+        }
+        Log.d(TAG, "SABR timeline anchored at ${baseOffsetMs}ms")
+        onBaseOffsetAnchored?.invoke(baseOffsetMs)
+    }
+
     private suspend fun startFollowUpLoop() {
         var lastRequestAtMs = System.currentTimeMillis()
+        var firstIteration = true
+        var pacedMedialessStreak = 0
         while (isRunning && consecutiveErrors < MAX_FOLLOW_UP_ERRORS) {
-            delay(POLL_INTERVAL_MS)
+            val needImmediateFollowUp = firstIteration && bufferedAheadMs(controller.sessionState) <= 0L
+            firstIteration = false
+            if (!needImmediateFollowUp) delay(POLL_INTERVAL_MS)
             if (!isRunning) break
 
             val reloadJob = playerResponseReloadJob
@@ -345,10 +415,11 @@ class SabrOrchestrator(
             }
 
             val maxGapMs =
-                state.maxTimeSinceLastRequestMs.takeIf { it > 0 }
-                    ?: DEFAULT_MAX_REQUEST_GAP_MS
+                (state.maxTimeSinceLastRequestMs.takeIf { it > 0 } ?: DEFAULT_MAX_REQUEST_GAP_MS)
+                    .coerceAtLeast(MIN_HEARTBEAT_GAP_MS)
             val heartbeatDue = now - lastRequestAtMs >= maxGapMs
-            if (!heartbeatDue && bufferedAheadMs(state) >= targetReadaheadMs(state)) {
+            val bufferedMs = bufferedAheadMs(state)
+            if (!heartbeatDue && bufferedMs >= targetReadaheadMs(state)) {
                 continue
             }
 
@@ -376,6 +447,15 @@ class SabrOrchestrator(
             try {
                 controller.requestNextSegments()
                 lastRequestAtMs = System.currentTimeMillis()
+                if (controller.lastResponseHadMedia) {
+                    pacedMedialessStreak = 0
+                } else if (bufferedAheadMs(state) >= HEALTHY_BUFFER_MS) {
+                    // Server paced an empty response while we already hold healthy readahead: back off instead of polling rapidly.
+                    pacedMedialessStreak = (pacedMedialessStreak + 1).coerceAtMost(4)
+                    val paceDelay = (HEALTHY_BUFFER_BACKOFF_MS * pacedMedialessStreak)
+                        .coerceAtMost(MAX_HEALTHY_BUFFER_BACKOFF_MS)
+                    delay(paceDelay)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {

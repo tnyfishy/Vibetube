@@ -34,13 +34,17 @@ internal fun VideoInformationPanel(ui: WatchUiState, state: PlayerUiState, onClo
     BackHandler(ui.descriptionOpen, onClose)
     AnimatedVisibility(ui.descriptionOpen, enter = slideInVertically { it } + fadeIn(),
         exit = slideOutVertically { it } + fadeOut()) {
-        Surface(Modifier.fillMaxSize(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
+        Surface(
+            Modifier.fillMaxSize(),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = SHEET_RADIUS, topEnd = SHEET_RADIUS),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
             Column {
                 Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
                     Box(Modifier.width(40.dp).height(4.dp).background(MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small))
                 }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.Top) {
-                    Text(ui.info?.title ?: state.current?.title.orEmpty(), Modifier.weight(1f).padding(top = 8.dp), style = MaterialTheme.typography.titleLarge)
+                    Text(ui.info?.title ?: state.current?.title.orEmpty(), Modifier.weight(1f).padding(top = 8.dp), style = MaterialTheme.typography.titleLargeEmphasized)
                     TooltipIconButton(VIcon.Close, stringResource(R.string.action_close), onClose)
                 }
                 LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -55,7 +59,7 @@ internal fun VideoInformationPanel(ui: WatchUiState, state: PlayerUiState, onClo
                     item {
                         val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0] ?: java.util.Locale.getDefault()
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            InfoStat(ui.votes?.likes?.let { compactCount(it.toString()) } ?: ui.info?.likeCountText ?: "—", stringResource(R.string.video_likes), Modifier.weight(1f))
+                            InfoStat(ui.votes?.likes?.let { localizedCount(it.toString()) } ?: localizedCount(ui.info?.likeCountText) ?: "—", stringResource(R.string.video_likes), Modifier.weight(1f))
                             InfoStat(compactViews(ui.info?.viewCountText, locale) ?: "—", stringResource(R.string.channel_about_views), Modifier.weight(1f))
                             val date = shortPublicationDate(ui.info?.dateText, locale)
                             val year = date?.let { Regex("\\b(?:19|20)\\d{2}\\b").find(it)?.value }
@@ -105,6 +109,13 @@ internal fun socialIconFor(url: String): Int? {
         matches("x.com") || matches("twitter.com") -> R.drawable.social_x
         matches("youtube.com") || matches("youtu.be") -> R.drawable.social_youtube
         matches("spotify.com") -> R.drawable.social_spotify
+        matches("soundcloud.com") || matches("soundcloud.app.goo.gl") -> R.drawable.social_soundcloud
+        matches("discord.com") || matches("discord.gg") || matches("discordapp.com") -> R.drawable.social_discord
+        matches("twitch.tv") -> R.drawable.social_twitch
+        matches("reddit.com") || matches("redd.it") -> R.drawable.social_reddit
+        matches("threads.net") || matches("threads.com") -> R.drawable.social_threads
+        matches("patreon.com") -> R.drawable.social_patreon
+        matches("bandcamp.com") -> R.drawable.social_bandcamp
         matches("t.me") || matches("telegram.org") -> R.drawable.social_telegram
         matches("github.com") -> R.drawable.social_github
         else -> null
@@ -126,7 +137,7 @@ internal fun socialDescription(base: androidx.compose.ui.text.AnnotatedString): 
             val key = "social-$index"
             icons[key] = InlineTextContent(Placeholder(1.15.em, 1.15.em, PlaceholderVerticalAlign.TextCenter)) {
                 androidx.compose.foundation.Image(painterResource(icon), contentDescription = null, modifier = Modifier.fillMaxSize(),
-                    colorFilter = if (icon == R.drawable.social_x || icon == R.drawable.social_github) androidx.compose.ui.graphics.ColorFilter.tint(MaterialTheme.colorScheme.onSurface) else null)
+                    colorFilter = if (icon == R.drawable.social_x || icon == R.drawable.social_github || icon == R.drawable.social_threads) androidx.compose.ui.graphics.ColorFilter.tint(MaterialTheme.colorScheme.onSurface) else null)
             }
             appendInlineContent(key, "●")
             append(" ")

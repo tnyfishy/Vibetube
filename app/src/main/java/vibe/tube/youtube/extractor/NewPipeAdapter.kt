@@ -25,6 +25,8 @@ import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.stream.*
 import vibe.tube.core.AppError
 import vibe.tube.youtube.model.*
+import vibe.tube.youtube.parser.textEmojis
+import vibe.tube.youtube.parser.YouTubeEmojis
 import vibe.tube.youtube.model.Page as UiPage
 import vibe.tube.youtube.player.*
 
@@ -157,7 +159,8 @@ class NewPipeAdapter(http: OkHttpClient) : PublicExtractor, PlaybackExtractor {
         CommentsPage(page.items.map { comment ->
             Comment(comment.commentId, comment.uploaderName, channelId(comment.uploaderUrl), comment.uploaderAvatars.firstOrNull()?.url, comment.commentText.content,
                 comment.textualUploadDate, comment.likeCount.takeIf { it >= 0 }?.toString(), comment.replyCount.takeIf { it > 0 }?.toString(), false, comment.isChannelOwner, false, false,
-                token("comments", id, "", comment.replies, locale), creatorHeart = comment.isHeartedByUploader, authorBadge = if (comment.isUploaderVerified) ChannelBadge.Verified else ChannelBadge.None)
+                token("comments", id, "", comment.replies, locale), creatorHeart = comment.isHeartedByUploader, authorBadge = if (comment.isUploaderVerified) ChannelBadge.Verified else ChannelBadge.None,
+                emojis = kotlinx.serialization.json.JsonPrimitive(comment.commentText.content).textEmojis(YouTubeEmojis.images))
         }, token("comments", id, "", page.nextPage, locale), emptyList(), null, null, null)
     }
     override suspend fun media(id: String, locale: ContentLocale): ResolvedMedia {

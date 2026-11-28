@@ -160,11 +160,11 @@ class SearchHistoryTest {
     }
 
     @Test
-    fun privateModeKeepsNothingLocallyEither() = runTest(dispatcher) {
+    fun historyOffKeepsNothingLocallyEither() = runTest(dispatcher) {
         val provider = SearchProvider()
         val env = TestSessionEnv(provider = provider)
         env.manager.loginWithCookies(cookiesFor("alice"))
-        settings.update { it.copy(privateMode = true) }
+        settings.update { it.copy(saveLocalHistory = false) }
         val vm = viewModel(provider, env)
         backgroundScope.launch(dispatcher) { vm.recent.collect { } }
         vm.submit("secret")

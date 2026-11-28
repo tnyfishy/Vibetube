@@ -64,6 +64,7 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
@@ -437,7 +438,7 @@ internal fun MixQueuePanel(tr: MixPanelTransition, view: QueueView?, expanded: B
                 Modifier
                     .fillMaxSize()
                     .padding(PanelMargin)
-                    .onGloballyPositioned { panelHeight = it.size.height.toFloat().coerceAtLeast(1f) }
+                    .onSizeChanged { panelHeight = it.height.toFloat().coerceAtLeast(1f) }
                     .graphicsLayer {
                         val a = panelContentAlpha(tr.progress.value)
                         alpha = a
@@ -548,7 +549,7 @@ private fun MixQueueList(view: QueueView, controller: QueueControls) {
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = Spacing.sm, end = Spacing.sm, bottom = Spacing.md),
     ) {
-        items(view.queue.size, key = { keys[it] }) { index ->
+        items(view.queue.size, key = { keys[it] }, contentType = { "queue_video" }) { index ->
             val video = view.queue[index]
             val current = index == view.index
             val actions = remember(base, index) {

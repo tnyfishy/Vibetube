@@ -131,10 +131,17 @@ class SessionManager(
         }
     }
 
-    suspend fun verifyActive(): AuthState = verifyMutex.withLock {
+    suspend fun verifyActive(force: Boolean = true): AuthState = verifyMutex.withLock {
         val session = currentSession() ?: run {
             authStateFlow.value = AuthState.Guest
             return authStateFlow.value
+        }
+        if (!force) {
+            when (val current = authStateFlow.value) {
+                is AuthState.Verified -> if (current.accountId == session.id) return current
+                is AuthState.Expired -> if (current.accountId == session.id) return current
+                else -> Unit
+            }
         }
         authStateFlow.value = AuthState.Verifying(session.id)
         when (val result = provider.verify(session, localeProvider())) {
@@ -170,7 +177,7 @@ class SessionManager(
             is AuthState.Expired -> throw AppError.SessionExpired(state.accountId)
             else -> Unit
         }
-        return when (val state = verifyActive()) {
+        return when (val state = verifyActive(force = false)) {
             is AuthState.Verified -> currentSession()?.toContext()
             is AuthState.Expired -> throw AppError.SessionExpired(state.accountId)
             is AuthState.Unverified -> throw AppError.Network(null, "session_unverified:${state.reason}")

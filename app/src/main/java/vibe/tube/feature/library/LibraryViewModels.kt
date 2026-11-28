@@ -61,9 +61,10 @@ class MergedHistoryViewModel @Inject constructor(
     private val session: SessionManager,
 ) : ViewModel() {
     private val account = feeds.history(viewModelScope)
+    val accountState = account.state
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val local = session.context.flatMapLatest { history.recentPlayback(it?.scopeKey ?: FeedController.GUEST_SCOPE) }
+    private val local = session.context.flatMapLatest { history.recentPlayback(it?.scopeKey ?: FeedController.GUEST_SCOPE, limit = Int.MAX_VALUE) }
 
     val entries: StateFlow<List<HistoryEntry>> = kotlinx.coroutines.flow.combine(local, account.state.map { it.items }.distinctUntilChanged()) { device, remote ->
         val seen = HashSet<String>()
@@ -79,6 +80,7 @@ class MergedHistoryViewModel @Inject constructor(
     }.flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun loadMore() = account.loadMore()
+    fun loadMoreWhile(predicate: (List<vibe.tube.youtube.model.FeedItem>) -> Boolean) = account.loadMoreWhile(predicate)
     fun refresh() = account.refresh()
 
     private fun scope(): String = session.currentContext()?.scopeKey ?: FeedController.GUEST_SCOPE

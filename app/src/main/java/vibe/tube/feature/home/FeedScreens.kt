@@ -1,6 +1,8 @@
 package vibe.tube.feature.home
 
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import androidx.compose.foundation.layout.navigationBarsPadding
 
 import vibe.tube.youtube.model.bestFor
 import androidx.compose.foundation.layout.size
@@ -27,12 +29,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.layout.onGloballyPositioned
 import vibe.tube.ui.components.HeaderSurface
+import vibe.tube.ui.components.pressScale
 import vibe.tube.ui.components.SearchHeaderRow
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.size
-import androidx.compose.ui.zIndex
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -44,6 +46,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.TooltipBox
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,7 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import vibe.tube.R
 import vibe.tube.account.AuthState
@@ -95,6 +100,7 @@ fun HomeScreen(
     }
     androidx.lifecycle.compose.LifecycleResumeEffect(viewModel) {
         viewModel.refreshIfStale(HOME_STALE_MS)
+        viewModel.refreshContinueWatching()
         onPauseOrDispose { }
     }
     val selectedFeed by viewModel.selectedFeed.collectAsStateWithLifecycle()
@@ -102,9 +108,8 @@ fun HomeScreen(
     val homeChips by viewModel.homeChips.collectAsStateWithLifecycle()
     val selectedChip by viewModel.selectedChip.collectAsStateWithLifecycle()
     val state by selectedFeed.state.collectAsStateWithLifecycle()
-    val hideShorts by viewModel.hideShorts.collectAsStateWithLifecycle()
     val auth by viewModel.authState.collectAsStateWithLifecycle()
-    val gridState = savedFeedGrid(topic.name)
+    val gridState = savedFeedGrid(selectedChip ?: topic.name)
     val density = androidx.compose.ui.platform.LocalDensity.current
     val statusTop = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val surface = MaterialTheme.colorScheme.surface
@@ -112,6 +117,7 @@ fun HomeScreen(
     var headerOffset by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     var returningToTop by remember { androidx.compose.runtime.mutableStateOf(false) }
     val headerMotionOwner = remember { intArrayOf(0) }
+    val atTop: () -> Boolean = { gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0 }
     val headerNested = remember(gridState) {
         object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
             override fun onPreScroll(available: androidx.compose.ui.geometry.Offset, source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): androidx.compose.ui.geometry.Offset {
@@ -119,19 +125,22 @@ fun HomeScreen(
                 headerMotionOwner[0]++
                 val h = headerHeightPx.toFloat()
                 if (h <= 0f) return androidx.compose.ui.geometry.Offset.Zero
-                val atTop = gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
-                headerOffset = if (atTop && available.y > 0f) 0f else (headerOffset + available.y).coerceIn(-h, 0f)
+                headerOffset = if (atTop() && available.y > 0f) 0f else (headerOffset + available.y).coerceIn(-h, 0f)
                 return androidx.compose.ui.geometry.Offset.Zero
             }
 
             override suspend fun onPostFling(consumed: androidx.compose.ui.unit.Velocity, available: androidx.compose.ui.unit.Velocity): androidx.compose.ui.unit.Velocity {
                 if (returningToTop) return androidx.compose.ui.unit.Velocity.Zero
-                
+
                 val h = headerHeightPx.toFloat()
                 val target = if (headerOffset < -h / 2f) -h else 0f
                 val owner = headerMotionOwner[0]
                 if (headerOffset != target && headerOffset != 0f && headerOffset != -h) {
-                    androidx.compose.animation.core.animate(headerOffset, target, animationSpec = androidx.compose.animation.core.tween(180)) { v, _ -> if (!returningToTop && owner == headerMotionOwner[0]) headerOffset = v }
+                    androidx.compose.animation.core.animate(
+                        initialValue = headerOffset,
+                        targetValue = target,
+                        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.9f, stiffness = 700f),
+                    ) { v, _ -> if (!returningToTop && owner == headerMotionOwner[0]) headerOffset = v }
                 }
                 return androidx.compose.ui.unit.Velocity.Zero
             }
@@ -139,24 +148,38 @@ fun HomeScreen(
     }
     androidx.compose.runtime.LaunchedEffect(viewModel, gridState) {
         viewModel.events.homeReselect.collectLatest {
-            val atTop = gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
+            val top = atTop()
             headerMotionOwner[0]++
             headerOffset = 0f
-            if (!atTop) {
+            if (!top) {
                 returningToTop = true
                 try { gridState.animateScrollToItem(0) }
                 finally { headerOffset = 0f; returningToTop = false }
             }
-            if (atTop) viewModel.refresh()
+            if (top) viewModel.refresh()
         }
     }
+    // Continue watching arrives after the feed (it is read from the account's history): when it lands above a feed that
+    // was still at the top, the feed stays at the top instead of keeping its first video in view.
+    val hasUnfinished = unfinished.isNotEmpty()
+    androidx.compose.runtime.LaunchedEffect(hasUnfinished) {
+        if (hasUnfinished && gridState.firstVisibleItemIndex == 1 && gridState.firstVisibleItemScrollOffset == 0) gridState.requestScrollToItem(0)
+    }
     val homeShorts = androidx.compose.runtime.remember(state.items) { state.items.filterIsInstance<vibe.tube.youtube.model.VideoItem>().filter { it.isShort } }
+    val firstShortId = homeShorts.firstOrNull()?.id
+    val homeItemFilter = androidx.compose.runtime.remember(firstShortId) {
+        { item: vibe.tube.youtube.model.FeedItem -> !(item is vibe.tube.youtube.model.VideoItem && item.isShort && item.id != firstShortId) }
+    }
+    val homeFullWidthItem = androidx.compose.runtime.remember {
+        { item: vibe.tube.youtube.model.FeedItem -> item is vibe.tube.youtube.model.VideoItem && item.isShort }
+    }
     val headerHeightDp = with(density) { headerHeightPx.toDp() }
-    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
+    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().background(surface)) {
         FeedContent(
             state = state,
             hideShorts = false,
-            itemFilter = { item -> !(item is vibe.tube.youtube.model.VideoItem && item.isShort && item.id != homeShorts.firstOrNull()?.id) },
+            itemFilter = homeItemFilter,
+            fullWidthItem = homeFullWidthItem,
             onRefresh = viewModel::refresh,
             onLoadMore = viewModel::loadMore,
             onLogin = onLogin,
@@ -176,6 +199,7 @@ fun HomeScreen(
         Box(
             Modifier
                 .fillMaxWidth()
+                .zIndex(3f)
                 .appRevealRise((-14).dp, lag = 0.05f)
                 .onSizeChanged { if (it.height > 0) headerHeightPx = it.height }
                 .graphicsLayer {
@@ -186,104 +210,146 @@ fun HomeScreen(
                 .padding(top = statusTop),
         ) {
             Column {
-            SearchHeaderRow(
-                title = stringResource(R.string.app_name),
-                onSearch = onSearch,
-                modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.sm),
-                visibilityScope = visibilityScope,
-                wordmark = true,
-                shown = { headerOffset > -headerHeightPx / 2f },
-            ) {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                val cookie = androidx.compose.material3.MaterialShapes.Cookie12Sided.toShape()
-                if (auth is AuthState.Guest) {
-                    
-                    Box(
-                        Modifier
-                            .size(Sizing.minTouchTarget)
-                            .clickable(
-                                interactionSource = null,
-                                
-                                indication = androidx.compose.material3.ripple(bounded = false, radius = HeaderAvatarSize / 2),
-                                role = androidx.compose.ui.semantics.Role.Button,
-                                onClickLabel = stringResource(R.string.action_sign_in),
-                                onClick = onLogin,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            Modifier.size(HeaderAvatarSize).clip(cookie).background(MaterialTheme.colorScheme.secondaryContainer),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            VIconImage(VIcon.Person, stringResource(R.string.action_sign_in), Modifier.size(HeaderIconSize - 2.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                BrowseHeader(
+                    signedIn = auth !is AuthState.Guest,
+                    avatarUrl = avatarUrl,
+                    unseen = unseen,
+                    onSearch = onSearch,
+                    onLogin = onLogin,
+                    onAccount = onAccount,
+                    onNotifications = { badge.clear(); onNotifications() },
+                )
+                androidx.compose.foundation.lazy.LazyRow(
+                    Modifier.padding(bottom = Spacing.sm),
+                    contentPadding = PaddingValues(horizontal = Spacing.lg), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (homeChips.isNotEmpty()) {
+                        item(key = "native_all") {
+                            ExpressiveFilterChip(
+                                selected = selectedChip == null,
+                                onClick = { viewModel.select(HomeTopic.All) },
+                                label = stringResource(R.string.topic_all),
+                            )
                         }
-                    }
-                } else {
-                    TooltipIconButton(
-                        VIcon.Notifications,
-                        stringResource(R.string.notifications_title),
-                        { badge.clear(); onNotifications() },
-                        iconSize = HeaderIconSize,
-                        badge = if (unseen > 0) { { CountBadge(unseen) } } else null,
-                    )
-                    
-                    Box(
-                        Modifier
-                            .size(Sizing.minTouchTarget)
-                            .clickable(
-                                interactionSource = null,
-                                indication = androidx.compose.material3.ripple(bounded = false, radius = HeaderAvatarSize / 2),
-                                role = androidx.compose.ui.semantics.Role.Button,
-                                onClickLabel = stringResource(R.string.nav_account),
-                                onClick = onAccount,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Avatar(avatarUrl, HeaderAvatarSize, description = stringResource(R.string.nav_account), shape = cookie)
+                        val choices = homeChips.filterNot { it.selected }
+                        items(choices.size, key = { "native:" + choices[it].key }, contentType = { "topic_chip" }) { i ->
+                            val chip = choices[i]
+                            ExpressiveFilterChip(
+                                selected = selectedChip == chip.key,
+                                onClick = { viewModel.selectChip(chip) },
+                                label = chip.title,
+                            )
+                        }
+                    } else items(HomeTopic.entries.size, key = { HomeTopic.entries[it].name }, contentType = { "topic_chip" }) { index ->
+                        val value = HomeTopic.entries[index]
+                        ExpressiveFilterChip(
+                            selected = topic == value,
+                            onClick = { viewModel.select(value) },
+                            label = stringResource(value.labelRes),
+                        )
                     }
                 }
-              }
-            }
-            androidx.compose.foundation.lazy.LazyRow(
-                contentPadding = PaddingValues(horizontal = Spacing.lg), horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (homeChips.isNotEmpty()) {
-                    item(key = "native_all") { androidx.compose.material3.FilterChip(selected = selectedChip == null, onClick = { viewModel.select(HomeTopic.All) }, label = { Text(stringResource(R.string.topic_all)) }) }
-                    val choices = homeChips.filterNot { it.selected }
-                    items(choices.size, key = { "native:" + choices[it].key }) { i ->
-                        val chip = choices[i]
-                        androidx.compose.material3.FilterChip(selected = selectedChip == chip.key, onClick = { viewModel.selectChip(chip) }, label = { Text(chip.title, maxLines = 1) })
-                    }
-                } else items(HomeTopic.entries.size, key = { HomeTopic.entries[it].name }) { index ->
-                    val value = HomeTopic.entries[index]
-                    androidx.compose.material3.FilterChip(
-                        selected = topic == value, onClick = { viewModel.select(value) },
-                        label = { Text(stringResource(value.labelRes), maxLines = 1) },
-                    )
-                }
-            }
-
             }
         }
     }
 }
+
+@Composable
+private fun ExpressiveFilterChip(selected: Boolean, onClick: () -> Unit, label: String) {
+    // M3 Expressive selection: rounded square when unselected (8dp), full pill (20dp) + emphasized label when selected.
+    val corner by androidx.compose.animation.core.animateDpAsState(
+        targetValue = if (selected) 20.dp else 8.dp,
+        animationSpec = vibe.tube.ui.theme.VibeMotion.fastSpatial(),
+        label = "chipCorner",
+    )
+    androidx.compose.material3.FilterChip(
+        selected = selected,
+        onClick = onClick,
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(corner),
+        label = {
+            Text(
+                label,
+                maxLines = 1,
+                style = if (selected) MaterialTheme.typography.labelLargeEmphasized else MaterialTheme.typography.labelLarge,
+            )
+        },
+    )
+}
+
+/**
+ * The browse header, in the app's type: the logo and "VibeTube", then search, notifications (signed in) and the
+ * round account avatar.
+ */
+@Composable
+internal fun BrowseHeader(
+    signedIn: Boolean,
+    avatarUrl: String?,
+    unseen: Int,
+    onSearch: () -> Unit,
+    onLogin: () -> Unit,
+    onAccount: () -> Unit,
+    onNotifications: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.sm, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        androidx.compose.foundation.Image(
+            androidx.compose.ui.res.painterResource(R.drawable.vibe_logo), null,
+            Modifier.size(BrowseLogoSize).clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp)),
+        )
+        Text(stringResource(R.string.app_name), Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.titleLargeEmphasized,
+            maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
+        val (searchOrigin, markSearchOrigin) = vibe.tube.ui.components.rememberSearchOrigin()
+        TooltipIconButton(VIcon.Search, stringResource(R.string.action_search), { markSearchOrigin(); onSearch() }, modifier = searchOrigin, iconSize = HeaderIconSize)
+        if (signedIn) TooltipIconButton(
+            VIcon.Notifications,
+            stringResource(R.string.notifications_title),
+            onNotifications,
+            iconSize = HeaderIconSize,
+            badge = if (unseen > 0) { { CountBadge(unseen) } } else null,
+        )
+        Box(
+            Modifier
+                .size(Sizing.minTouchTarget)
+                .clickable(
+                    interactionSource = null,
+                    indication = androidx.compose.material3.ripple(bounded = false, radius = HeaderAvatarSize / 2),
+                    role = androidx.compose.ui.semantics.Role.Button,
+                    onClickLabel = stringResource(if (signedIn) R.string.nav_account else R.string.action_sign_in),
+                    onClick = if (signedIn) onAccount else onLogin,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (signedIn) Avatar(avatarUrl, HeaderAvatarSize, description = stringResource(R.string.nav_account), shape = CircleShape)
+            else Box(
+                Modifier.size(HeaderAvatarSize).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                VIconImage(VIcon.Person, stringResource(R.string.action_sign_in), Modifier.size(HeaderIconSize - 2.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+            }
+        }
+    }
+}
+
+private val BrowseLogoSize = 34.dp
 
 internal val HeaderIconSize = vibe.tube.ui.components.HeaderGlyphSize
 internal val HeaderAvatarSize = 34.dp
 
 @Composable
 private fun CountBadge(count: Int) {
+    val spatial = vibe.tube.ui.theme.VibeMotion.fastSpatial<androidx.compose.ui.unit.IntOffset>()
+    val effects = vibe.tube.ui.theme.VibeMotion.fastEffects<Float>()
     androidx.compose.material3.Badge {
         androidx.compose.animation.AnimatedContent(
             targetState = if (count > 99) "99+" else count.toString(),
             transitionSpec = {
-                (androidx.compose.animation.slideInVertically(androidx.compose.animation.core.spring(stiffness = 900f)) { it / 2 } +
-                    androidx.compose.animation.fadeIn(androidx.compose.animation.core.spring(stiffness = 900f))) togetherWith
-                    androidx.compose.animation.fadeOut(androidx.compose.animation.core.spring(stiffness = 1400f)) using
+                (androidx.compose.animation.slideInVertically(spatial) { it / 2 } +
+                    androidx.compose.animation.fadeIn(effects)) togetherWith
+                    androidx.compose.animation.fadeOut(effects) using
                     androidx.compose.animation.SizeTransform(clip = false)
             },
             label = "badgeCount",
-        ) { Text(it) }
+        ) { Text(it, style = MaterialTheme.typography.labelSmallEmphasized) }
     }
 }
 
@@ -293,6 +359,10 @@ fun FeedItemContent(item: vibe.tube.youtube.model.FeedItem, queue: List<VideoIte
         is VideoItem -> VideoCard(item, queue)
         is PlaylistItem -> PlaylistCard(item)
         is ChannelItem -> ChannelRow(item)
+        is vibe.tube.youtube.model.PostItem -> {
+            val actions = vibe.tube.ui.components.LocalVideoActions.current
+            vibe.tube.ui.components.PostCard(item, onOpen = { actions.openPost(item.id, item.detailParams) })
+        }
     }
 }
 
@@ -320,22 +390,34 @@ fun SubscriptionsScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.lg), visibilityScope = visibilityScope)
                 Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.lg), verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.subscriptions_your_channels), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                    androidx.compose.material3.TextButton(onClick = { showChannels = true }) { Text(stringResource(R.string.subscriptions_see_all)) }
+                    androidx.compose.material3.TextButton(onClick = { showChannels = true }, shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.subscriptions_see_all)) }
                 }
                 androidx.compose.foundation.lazy.LazyRow(
                     contentPadding = PaddingValues(horizontal = Spacing.lg), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     val channels = channelsState.items.filterIsInstance<ChannelItem>().distinctBy { it.id }
-                    items(channels.size, key = { channels[it].id }) { i ->
+                    items(channels.size, key = { channels[it].id }, contentType = { "sub_channel" }) { i ->
                         val ch = channels[i]
                         val chosen = channel == ch.id
+                        val selectedAvatarShape = vibe.tube.ui.theme.VibeShape.expressiveAvatar
                         Column(Modifier.size(width = 88.dp, height = 100.dp)
                             .clip(MaterialTheme.shapes.large)
                             .background(if (chosen) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                             .bouncyClickable(MaterialTheme.shapes.large) { feedViewModel.select(if (chosen) null else ch.id) }.padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Avatar(ch.avatars.bestFor(128), 52.dp, channelId = ch.id)
-                            Text(ch.name, Modifier.padding(top = Spacing.xs), style = MaterialTheme.typography.labelSmall, maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                            Avatar(
+                                ch.avatars.bestFor(128),
+                                52.dp,
+                                shape = if (chosen) selectedAvatarShape else CircleShape,
+                                channelId = ch.id,
+                            )
+                            Text(
+                                ch.name,
+                                Modifier.padding(top = Spacing.xs),
+                                style = if (chosen) MaterialTheme.typography.labelSmallEmphasized else MaterialTheme.typography.labelSmall,
+                                color = if (chosen) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
                         }
                         if (i >= channels.lastIndex - 3) androidx.compose.runtime.LaunchedEffect(channels.size) { channelsViewModel.loadMore() }
                     }
@@ -353,7 +435,7 @@ fun SubscriptionsScreen(
                     Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.lg), verticalAlignment = Alignment.CenterVertically) {
                         Text(chosen?.name.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                         val actions = vibe.tube.ui.components.LocalVideoActions.current
-                        androidx.compose.material3.TextButton(onClick = { channel?.let(actions::openChannel) }) { Text(stringResource(R.string.subscriptions_open_channel)) }
+                        androidx.compose.material3.TextButton(onClick = { channel?.let(actions::openChannel) }, shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.subscriptions_open_channel)) }
                     }
                 }
             }
@@ -366,11 +448,27 @@ fun SubscriptionsScreen(
         ) { item, queue -> FeedItemContent(item, queue) }
     }
     if (showChannels) {
-        androidx.compose.material3.ModalBottomSheet(onDismissRequest = { showChannels = false }) {
-            Text(stringResource(R.string.nav_subscriptions), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(Spacing.lg))
+        androidx.compose.material3.ModalBottomSheet(
+            onDismissRequest = { showChannels = false },
+            sheetState = vibe.tube.ui.components.rememberVibeBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Text(stringResource(R.string.nav_subscriptions), style = MaterialTheme.typography.titleLargeEmphasized, modifier = Modifier.padding(Spacing.lg))
             val directory = channelsState.items.filterIsInstance<ChannelItem>().distinctBy { it.id }
-            androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxWidth()) {
-                items(directory.size, key = { directory[it].id }) { i ->
+            val dirListState = androidx.compose.foundation.lazy.rememberLazyListState()
+            androidx.compose.runtime.LaunchedEffect(dirListState, directory.size) {
+                androidx.compose.runtime.snapshotFlow {
+                    dirListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                }.distinctUntilChanged().collect { last ->
+                    if (directory.isNotEmpty() && last >= directory.lastIndex - 3) {
+                        channelsViewModel.loadMore()
+                    }
+                }
+            }
+            androidx.compose.foundation.lazy.LazyColumn(
+                state = dirListState,
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
+            ) {
+                items(directory.size, key = { directory[it].id }, contentType = { "sub_directory_row" }) { i ->
                     val ch = directory[i]
                     Row(Modifier.fillMaxWidth().bouncyClickable(MaterialTheme.shapes.large) { feedViewModel.select(ch.id); showChannels = false }.padding(Spacing.md), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
                         Avatar(ch.avatars.bestFor(128), 52.dp, channelId = ch.id)
@@ -378,10 +476,9 @@ fun SubscriptionsScreen(
                         val actions = vibe.tube.ui.components.LocalVideoActions.current
                         TooltipIconButton(VIcon.ArrowForward, stringResource(R.string.subscriptions_open_channel), { showChannels = false; actions.openChannel(ch.id) })
                     }
-                    if (i >= directory.lastIndex - 3) androidx.compose.runtime.LaunchedEffect(directory.size) { channelsViewModel.loadMore() }
                 }
-                if (channelsState.phase != vibe.tube.data.repo.FeedPhase.Idle) item { androidx.compose.material3.CircularProgressIndicator(Modifier.padding(Spacing.lg)) }
-                if (channelsState.failure != null || channelsState.loadMoreFailed) item { androidx.compose.material3.TextButton(onClick = { if (directory.isEmpty()) channelsViewModel.refresh() else channelsViewModel.loadMore() }) { Text(stringResource(R.string.action_retry)) } }
+                if (channelsState.phase != vibe.tube.data.repo.FeedPhase.Idle) item { androidx.compose.material3.LoadingIndicator(Modifier.padding(Spacing.lg)) }
+                if (channelsState.failure != null || channelsState.loadMoreFailed) item { androidx.compose.material3.TextButton(onClick = { if (directory.isEmpty()) channelsViewModel.refresh() else channelsViewModel.loadMore() }, shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.action_retry)) } }
                 if (directory.isEmpty() && channelsState.phase == vibe.tube.data.repo.FeedPhase.Idle && channelsState.failure == null) item { Text(stringResource(R.string.subs_empty_title), Modifier.padding(Spacing.lg)) }
             }
         }

@@ -29,11 +29,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import vibe.tube.R
 import vibe.tube.account.SessionManager
@@ -51,7 +52,7 @@ import vibe.tube.youtube.model.VideoItem
 
 @Composable
 fun CreatePlaylistDialog(onDismiss: () -> Unit, onCreate: (String, PlaylistPrivacy) -> Unit) {
-    var title by remember { mutableStateOf("") }
+    val titleState = androidx.compose.foundation.text.input.rememberTextFieldState()
     var privacy by remember { mutableStateOf(PlaylistPrivacy.Private) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -59,10 +60,9 @@ fun CreatePlaylistDialog(onDismiss: () -> Unit, onCreate: (String, PlaylistPriva
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
                 OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
+                    state = titleState,
                     label = { Text(stringResource(R.string.playlist_name)) },
-                    singleLine = true,
+                    lineLimits = androidx.compose.foundation.text.input.TextFieldLineLimits.SingleLine,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Column(Modifier.selectableGroup()) {
@@ -91,7 +91,7 @@ fun CreatePlaylistDialog(onDismiss: () -> Unit, onCreate: (String, PlaylistPriva
             }
         },
         confirmButton = {
-            TextButton(shapes = ButtonDefaults.shapes(), onClick = { onCreate(title, privacy) }, enabled = title.isNotBlank()) { Text(stringResource(R.string.action_create)) }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = { onCreate(titleState.text.toString(), privacy) }, enabled = titleState.text.isNotBlank()) { Text(stringResource(R.string.action_create)) }
         },
         dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
     )
@@ -121,16 +121,19 @@ fun PlaylistScreen(
     var menuOpen by remember { mutableStateOf(false) }
     val canEditMeta = owned && !systemList
 
+    val scrollBehavior = androidx.compose.material3.TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            androidx.compose.material3.MediumFlexibleTopAppBar(
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = { TooltipIconButton(VIcon.ArrowBack, stringResource(R.string.action_back), onBack) },
+                scrollBehavior = scrollBehavior,
                 actions = {
                     if (canEditMeta) {
                         androidx.compose.foundation.layout.Box {
                             TooltipIconButton(VIcon.MoreVert, stringResource(R.string.action_more), { menuOpen = true })
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)) {
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, shape = vibe.tube.ui.theme.VibeShape.menu) {
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.action_rename)) },
                                     leadingIcon = { VIconImage(VIcon.Edit, null) },
@@ -161,7 +164,7 @@ fun PlaylistScreen(
             header = {
                 item(key = "playlist-header", span = { GridItemSpan(maxLineSpan) }) {
                     Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                        Text(title, style = MaterialTheme.typography.headlineSmall)
+                        Text(title, style = MaterialTheme.typography.headlineSmallEmphasized)
                         val meta = listOfNotNull(state.subtitle, state.totalText).joinToString(" · ")
                         if (meta.isNotBlank()) {
                             Text(meta, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -202,18 +205,22 @@ fun PlaylistScreen(
         }
     }
     if (renaming) {
-        var name by remember { mutableStateOf(title) }
+        val nameState = androidx.compose.foundation.text.input.rememberTextFieldState(initialText = title)
         AlertDialog(
             onDismissRequest = { renaming = false },
             title = { Text(stringResource(R.string.action_rename)) },
             text = {
-                OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text(stringResource(R.string.playlist_name)) })
+                OutlinedTextField(
+                    state = nameState,
+                    lineLimits = androidx.compose.foundation.text.input.TextFieldLineLimits.SingleLine,
+                    label = { Text(stringResource(R.string.playlist_name)) },
+                )
             },
             confirmButton = {
                 TextButton(
                     shapes = ButtonDefaults.shapes(),
-                    enabled = name.isNotBlank(),
-                    onClick = { renaming = false; manage.rename(id, name, null, onDone = viewModel::refresh) },
+                    enabled = nameState.text.isNotBlank(),
+                    onClick = { renaming = false; manage.rename(id, nameState.text.toString(), null, onDone = viewModel::refresh) },
                 ) { Text(stringResource(R.string.action_save)) }
             },
             dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = { renaming = false }) { Text(stringResource(R.string.action_cancel)) } },

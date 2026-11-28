@@ -25,6 +25,8 @@ data class SabrStreamInfo(
     val clientNameId: Int = 1,
     val clientVersion: String = "",
     val clientUserAgent: String = "",
+    /** True when the session should request and play only the audio track (`enabledTrackTypes = 1`). */
+    val audioOnly: Boolean = false,
 )
 
 data class SabrFormat(
@@ -62,9 +64,13 @@ class SabrOffer(
     val heights: List<Int> get() = videos.map { it.height }.filter { it > 0 }
 
     /** The pair for [targetHeight] (null = the tallest), or null when the answer lacks either track. */
-    fun select(targetHeight: Int?, preferredCodec: String? = null): SabrStreamInfo? {
+    fun select(
+        targetHeight: Int?,
+        preferredCodec: String? = null,
+        preferredAudioTrack: String? = null,
+    ): SabrStreamInfo? {
         val video = (if (targetHeight == null) bestVideo(preferredCodec) else videoForHeight(targetHeight, preferredCodec)) ?: return null
-        val audio = bestAudio(video) ?: return null
+        val audio = bestAudio(video, preferredAudioTrack) ?: return null
         return SabrStreamInfo(
             streamingUrl = streamingUrl,
             audioItag = audio.itag,
@@ -86,6 +92,35 @@ class SabrOffer(
             clientNameId = clientNameId,
             clientVersion = clientVersion,
             clientUserAgent = clientUserAgent,
+            audioOnly = false,
+        )
+    }
+
+    /** Audio-only SABR selection for listen-only mode so zero video segments are requested or buffered. */
+    fun selectAudioOnly(preferredAudioTrack: String? = null): SabrStreamInfo? {
+        val audio = bestAudio(video = null, preferredAudioTrack = preferredAudioTrack) ?: return null
+        return SabrStreamInfo(
+            streamingUrl = streamingUrl,
+            audioItag = audio.itag,
+            audioLmt = audio.lastModified,
+            videoItag = 0,
+            videoLmt = 0L,
+            audioXtags = audio.xtags,
+            videoXtags = "",
+            durationMs = durationMs,
+            poToken = poToken,
+            visitorId = visitorId,
+            ustreamerConfig = ustreamerConfig,
+            audioMimeType = audio.mimeType,
+            videoMimeType = "",
+            audioTrackId = audio.audioTrackId.orEmpty(),
+            targetHeight = 0,
+            videoHeight = 0,
+            cpn = cpn,
+            clientNameId = clientNameId,
+            clientVersion = clientVersion,
+            clientUserAgent = clientUserAgent,
+            audioOnly = true,
         )
     }
 
@@ -96,10 +131,13 @@ class SabrOffer(
         return id.substringAfterLast('.', missingDelimiterValue = "4") == "4"
     }
 
-    private fun bestAudio(video: SabrFormat): SabrFormat? {
+    private fun bestAudio(video: SabrFormat?, preferredAudioTrack: String?): SabrFormat? {
         val all = audios
-        val candidates = all.filter(::isOriginalTrack).ifEmpty { all }
-        val wantsMp4 = video.mimeType.lowercase().contains("mp4") && VideoCodecUtils.codecKeyFromMimeType(video.mimeType) == "h264"
+        val byTrack = preferredAudioTrack?.takeIf { it.isNotBlank() }?.let { wanted ->
+            all.filter { it.audioTrackId == wanted }
+        }?.takeIf { it.isNotEmpty() }
+        val candidates = byTrack ?: all.filter(::isOriginalTrack).ifEmpty { all }
+        val wantsMp4 = video != null && video.mimeType.lowercase().contains("mp4") && VideoCodecUtils.codecKeyFromMimeType(video.mimeType) == "h264"
         val compatible = if (wantsMp4) {
             candidates.filter { it.mimeType.contains("mp4", ignoreCase = true) }.ifEmpty { all.filter { it.mimeType.contains("mp4", ignoreCase = true) } }
         } else {

@@ -90,7 +90,7 @@ internal fun CommentsPanel(tr: CommentsTransition, ui: WatchUiState, auth: AuthS
     
     LaunchedEffect(tr.open) { if (!tr.open) focusManager.clearFocus() }
     val panelColor = MaterialTheme.colorScheme.surfaceContainerLow
-    val topCorner = with(density) { 20.dp.toPx() }
+    val topCorner = with(density) { SHEET_RADIUS.toPx() }
 
     fun range() = tr.panelH
     fun pull(delta: Float): Float {
@@ -192,4 +192,93 @@ internal fun CommentsPanel(tr: CommentsTransition, ui: WatchUiState, auth: AuthS
         }
     }
 }
+}
+
+/**
+ * Reusable watch panel docked flush under the video with matching top corners ([SHEET_RADIUS]) and
+ * drag-to-dismiss interaction identical to [CommentsPanel]. Video playback continues uninterrupted.
+ */
+@Composable
+internal fun DockedWatchPanel(
+    tr: CommentsTransition,
+    header: @Composable () -> Unit,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val shown by remember { derivedStateOf { tr.open || tr.progress.value > 0f } }
+    BackHandler(enabled = tr.open) { scope.launch { tr.hide() } }
+    if (!shown) return
+
+    val density = LocalDensity.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    LaunchedEffect(tr.open) { if (!tr.open) focusManager.clearFocus() }
+
+    val panelColor = MaterialTheme.colorScheme.surfaceContainerLow
+    val topCorner = with(density) { SHEET_RADIUS.toPx() }
+
+    fun range() = tr.panelH
+    fun pull(delta: Float): Float {
+        val before = tr.progress.value
+        val after = (before - delta / range()).coerceIn(0f, 1f)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { tr.progress.snapTo(after) }
+        return (before - after) * range()
+    }
+    suspend fun settle(velocity: Float) {
+        if (tr.progress.value < 0.72f || velocity > 1200f) tr.hide()
+        else tr.progress.animateTo(1f, spring(dampingRatio = 1f, stiffness = 500f))
+    }
+    val nested = remember(tr) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
+                if (available.y < 0f && tr.progress.value < 1f && source == NestedScrollSource.UserInput) Offset(0f, pull(available.y)) else Offset.Zero
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+                if (available.y > 0f && source == NestedScrollSource.UserInput) Offset(0f, pull(available.y)) else Offset.Zero
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (tr.progress.value >= 1f) return Velocity.Zero
+                settle(available.y)
+                return available
+            }
+        }
+    }
+    val dragState = rememberDraggableState { delta -> pull(delta) }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val p = tr.progress.value
+                translationY = (1f - p) * size.height
+                alpha = (p * 4f).coerceIn(0f, 1f)
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = topCorner, topEnd = topCorner)
+                clip = true
+            }
+            .background(panelColor)
+            .pointerInput(Unit) {}
+            .clearFocusOnOutsideTap(focusManager)
+            .nestedScroll(nested),
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .draggable(
+                        orientation = Orientation.Vertical,
+                        state = dragState,
+                        onDragStopped = { velocity -> scope.launch { settle(velocity) } },
+                    ),
+            ) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 8.dp)
+                        .size(width = 32.dp, height = 4.dp)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape),
+                )
+                header()
+            }
+            content()
+        }
+    }
 }

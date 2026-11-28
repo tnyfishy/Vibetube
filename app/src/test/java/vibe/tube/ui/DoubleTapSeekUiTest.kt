@@ -86,15 +86,16 @@ class DoubleTapSeekUiTest {
         rule.onNodeWithText("10").assertIsDisplayed()
     }
 
+    /** While the seek card is up, each further tap seeks again (as YouTube does) instead of toggling the controls. */
     @Test
-    fun singleTapAfterDoubleTapDoesNotSeekAgain() {
+    fun tapWhileTheCardIsUpSeeksAgain() {
         show()
         rule.onRoot().tapAt(right(), double = true)
         rule.waitForIdle()
         rule.onRoot().tapAt(right(), double = false)
         rule.mainClock.advanceTimeBy(1_000)
         rule.waitForIdle()
-        assertEquals(listOf(10_000L), seeks)
+        assertEquals(listOf(10_000L, 10_000L), seeks)
     }
 
     @Test
@@ -102,9 +103,9 @@ class DoubleTapSeekUiTest {
         show()
         rule.onRoot().tapAt(right(), double = true)
         rule.waitForIdle()
-        rule.onRoot().tapAt(right(), double = true)
+        rule.onRoot().tapAt(right(), double = false)
         rule.waitForIdle()
-        rule.onRoot().tapAt(left(), double = true)
+        rule.onRoot().tapAt(left(), double = false)
         rule.waitForIdle()
         assertEquals(listOf(10_000L, 10_000L, -10_000L), seeks)
         rule.onNodeWithText("10").assertIsDisplayed()

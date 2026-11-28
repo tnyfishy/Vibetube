@@ -19,6 +19,24 @@ import vibe.tube.youtube.parser.SuggestParser
 import vibe.tube.youtube.parser.WatchParser
 
 class ParserTest {
+    @Test fun modernMemberThumbnailBadgesDoNotBecomeTheDuration() {
+        val node = kotlinx.serialization.json.Json.parseToJsonElement("""{
+            "contentId":"member00001","contentType":"LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata":{"lockupMetadataViewModel":{"title":{"content":"Member video"}}},
+            "contentImage":{"thumbnailViewModel":{"overlays":[{"thumbnailBottomOverlayViewModel":{"badges":[
+                {"thumbnailBadgeViewModel":{"text":"Hội viên","badgeStyle":"BADGE_STYLE_TYPE_MEMBERS_ONLY"}},
+                {"thumbnailBadgeViewModel":{"text":"12:34"}}
+            ]}}]}}
+        }""")
+        val video = ItemParsers.parse("lockupViewModel", node) as VideoItem
+        assertTrue(video.membersOnly)
+        assertEquals("12:34", video.durationText)
+        val ordinary = ItemParsers.parse("lockupViewModel", kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"contentId":"regular0001","contentType":"LOCKUP_CONTENT_TYPE_VIDEO","metadata":{"lockupMetadataViewModel":{"title":{"content":"Hội viên"}}}}"""
+        )) as VideoItem
+        assertFalse("a title is not a membership badge", ordinary.membersOnly)
+    }
+
 
     @Test
     fun creatorHeartsComeFromToolbarStateNotAuthorIdentity() {
@@ -215,5 +233,63 @@ class ParserTest {
         assertEquals(125, ItemParsers.durationSeconds("2:05"))
         assertNull(ItemParsers.durationSeconds("LIVE"))
         assertNull(ItemParsers.durationSeconds(null))
+    }
+
+    @Test
+    fun feedParserSinglePassPreservesHistoryGroupsChipsAdsAndContinuation() {
+        val root = Fixtures.json.parseToJsonElement(
+            """
+            {
+              "header": {
+                "chipCloudChipRenderer": {
+                  "text": {"simpleText": "Tất cả"},
+                  "navigationEndpoint": {"browseEndpoint": {"browseId": "FEwhat_to_watch", "params": "p0"}},
+                  "isSelected": true
+                }
+              },
+              "contents": {
+                "sectionListRenderer": {
+                  "contents": [
+                    {
+                      "itemSectionRenderer": {
+                        "header": {
+                          "itemSectionHeaderRenderer": {
+                            "title": {"simpleText": "Hôm nay"}
+                          }
+                        },
+                        "contents": [
+                          {
+                            "videoRenderer": {
+                              "videoId": "vid1",
+                              "title": {"simpleText": "Video 1"}
+                            }
+                          },
+                          {
+                            "adSlotRenderer": {}
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "continuationItemRenderer": {
+                        "continuationEndpoint": {
+                          "continuationCommand": {"token": "NEXT_HIST"}
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val page = FeedParser.parse(root)
+        assertEquals(1, page.items.size)
+        val item = page.items.first() as VideoItem
+        assertEquals("vid1", item.id)
+        assertEquals("Hôm nay", item.historyGroup)
+        assertEquals(1, page.adsSkipped)
+        assertEquals("NEXT_HIST", page.continuation)
+        assertEquals(listOf("Tất cả"), page.chips.map { it.title })
     }
 }

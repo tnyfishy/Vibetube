@@ -61,23 +61,31 @@ class InnerTubeProvider(
         if (!vibe.tube.account.SapisidAuth.hasCredentials(jar)) return VerifyResult.LoggedOut
         val auth = RequestAuth(session.id, jar, session.pageId, session.visitorData)
         return try {
-            val (menu, pendingIdentities) = coroutineScope {
-                
+            coroutineScope {
                 val list = async {
                     runCatching {
                         val r = client.post("account/accounts_list", locale = locale, auth = auth, skipLoggedOutCheck = true)
                         AccountParser.parseIdentities(r.root)
                     }.getOrDefault(emptyList())
                 }
-                client.post("account/account_menu", locale = locale, auth = auth, skipLoggedOutCheck = true) to list
+                val menu = client.post("account/account_menu", locale = locale, auth = auth, skipLoggedOutCheck = true)
+                val profile = AccountParser.parseMenu(menu.root)
+                if (!profile.loggedIn) {
+                    list.cancel()
+                    client.forgetAccount(jar)
+                    return@coroutineScope VerifyResult.LoggedOut
+                }
+                val identities = if (session.identities.isNotEmpty()) {
+                    kotlinx.coroutines.withTimeoutOrNull(VERIFY_IDENTITIES_TIMEOUT_MS) { list.await() }
+                        ?: run {
+                            list.cancel()
+                            session.identities
+                        }
+                } else {
+                    list.await()
+                }
+                VerifyResult.Verified(profile, identities, menu.visitorData ?: session.visitorData, jar.snapshot())
             }
-            val profile = AccountParser.parseMenu(menu.root)
-            if (!profile.loggedIn) {
-                client.forgetAccount(jar)
-                return VerifyResult.LoggedOut
-            }
-            val identities = pendingIdentities.await()
-            VerifyResult.Verified(profile, identities, menu.visitorData ?: session.visitorData, jar.snapshot())
         } catch (e: AppError.SessionExpired) {
             VerifyResult.LoggedOut
         } catch (e: AppError) {
@@ -107,6 +115,11 @@ class InnerTubeProvider(
     override suspend fun homeChip(call: ProviderCall, chip: vibe.tube.youtube.model.HomeChip, continuation: String?): Page<FeedItem> =
         page(browse(call, chip.browseId ?: "FEwhat_to_watch", continuation ?: chip.continuation, chip.params))
 
+    override suspend fun guestHome(call: ProviderCall, continuation: String?): Page<FeedItem> {
+        if (continuation == null) client.ensureGuestVisitor(call.locale)
+        return page(browse(call.copy(auth = null), "FEwhat_to_watch", continuation))
+    }
+
     override suspend fun home(call: ProviderCall, continuation: String?): Page<FeedItem> {
         requireAuth(call, "home")
         return page(browse(call, "FEwhat_to_watch", continuation))
@@ -123,11 +136,23 @@ class InnerTubeProvider(
         }
         val lists: List<List<FeedItem>> = kotlinx.coroutines.coroutineScope {
             if (continuation == null) {
-                destinations.map { id -> async { runCatching { page(browse(call, id, null)).items }.getOrDefault(emptyList()) } }.awaitAll()
+                destinations.map { id ->
+                    async {
+                        kotlinx.coroutines.withTimeoutOrNull(FEED_LANE_TIMEOUT_MS) {
+                            runCatching { page(browse(call, id, null)).items }.getOrNull()
+                        }.orEmpty()
+                    }
+                }.awaitAll()
             } else {
                 // Each later page follows what YouTube shows next to a few videos already on screen.
                 val seeds = synchronized(state) { state.seeds.shuffled().take(EXPLORE_SEEDS_PER_PAGE) }
-                seeds.map { id -> async { runCatching { watch(call, id, null, null).related }.getOrDefault(emptyList()) } }.awaitAll()
+                seeds.map { id ->
+                    async {
+                        kotlinx.coroutines.withTimeoutOrNull(FEED_LANE_TIMEOUT_MS) {
+                            runCatching { watch(call, id, null, null).related }.getOrNull()
+                        }.orEmpty()
+                    }
+                }.awaitAll()
             }
         }
         val woven = ArrayList<FeedItem>()
@@ -171,7 +196,11 @@ class InnerTubeProvider(
         }
         val pages: List<Page<FeedItem>> = kotlinx.coroutines.coroutineScope {
             requests.map { body ->
-                async { runCatching { page(client.post("search", body, call.locale, call.auth)) }.getOrNull() }
+                async {
+                    kotlinx.coroutines.withTimeoutOrNull(FEED_LANE_TIMEOUT_MS) {
+                        runCatching { page(client.post("search", body, call.locale, call.auth)) }.getOrNull()
+                    }
+                }
             }.awaitAll().filterNotNull()
         }
         if (pages.isEmpty()) throw AppError.Network(null, "trending")
@@ -191,6 +220,9 @@ class InnerTubeProvider(
     }
 
     private val servedShorts = LinkedHashSet<String>()
+    /** Guarded by [servedShorts]: the reel page count, and the page each subscribed channel last brought a reel to. */
+    private var shortsPage = 0
+    private val channelShownOnPage = HashMap<String, Int>()
 
     /**
      * YouTube's own reel feed, the endless anonymous `reel_watch_sequence` chain; the topic searches below take over
@@ -224,12 +256,26 @@ class InnerTubeProvider(
             val reels = page.items.filter { servedShorts.add(it.id) }.toMutableList()
             // A signed-in feed carries a few reels from subscribed channels, spread through the page rather than heading it:
             // the newest from the subscriptions feed, then those the channel walk has found on the channels' own Shorts tabs.
-            val picked = mine.filter { it.id !in servedShorts }.take(SUBSCRIPTION_SHORTS_PER_PAGE) +
-                walked.filter { it.id !in servedShorts }.take(CHANNEL_SHORTS_PER_PAGE)
-            picked.distinctBy { it.id }.forEachIndexed { i, reel ->
+            // They never outnumber the feed's own reels (at most one in three), a channel brings one reel per page, and a
+            // channel just shown waits a few pages before it comes back, so one busy channel cannot take over the feed.
+            val pageNo = ++shortsPage
+            val budget = reels.size / 3
+            val channels = HashSet<String>()
+            val picked = (mine.filter { it.id !in servedShorts }.take(SUBSCRIPTION_SHORTS_PER_PAGE) +
+                walked.filter { it.id !in servedShorts }.take(CHANNEL_SHORTS_PER_PAGE))
+                .distinctBy { it.id }
+                .filter { reel ->
+                    val channel = reel.channelId ?: return@filter true
+                    val last = channelShownOnPage[channel]
+                    (last == null || pageNo - last >= CHANNEL_REPEAT_PAGES) && channels.add(channel)
+                }
+                .take(budget)
+            picked.forEachIndexed { i, reel ->
                 servedShorts.add(reel.id)
+                reel.channelId?.let { channelShownOnPage[it] = pageNo }
                 reels.add(minOf(1 + i * 3, reels.size), reel)
             }
+            if (channelShownOnPage.size > 200) channelShownOnPage.entries.removeAll { pageNo - it.value >= CHANNEL_REPEAT_PAGES }
             while (servedShorts.size > SHORTS_SEEN_LIMIT) servedShorts.remove(servedShorts.first())
             reels
         }
@@ -272,7 +318,9 @@ class InnerTubeProvider(
                 channels[channelCursor++ % channels.size]
             }
             val reels = try {
+                // The channel's own tab leaves its reels unsigned; they are tagged so the feed can spread channels out.
                 channelTab(call, channelId, "shorts", null).items.filterIsInstance<VideoItem>().take(CHANNEL_REELS_PER_VISIT)
+                    .map { if (it.channelId == null) it.copy(channelId = channelId) else it }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -419,7 +467,7 @@ class InnerTubeProvider(
      * Shorts only when the stats URL names the Shorts page (`el=shortspage`), which only the reel's own player answer does:
      * a plain /player answer names the watch page and lands a short among the long videos.
      */
-    override suspend fun markWatched(call: ProviderCall, videoId: String, short: Boolean) {
+    override suspend fun markWatched(call: ProviderCall, videoId: String, short: Boolean): WatchTracking? {
         requireAuth(call, "history")
         val player = buildJsonObject {
             put("videoId", videoId)
@@ -428,25 +476,23 @@ class InnerTubeProvider(
             put("racyCheckOk", true)
         }
         fun tracking(root: kotlinx.serialization.json.JsonElement?) = root.path("playbackTracking", "videostatsPlaybackUrl", "baseUrl").str
-        val reel = if (!short) null else try {
-            tracking(
-                client.post(
-                    "reel/reel_item_watch",
-                    buildJsonObject {
-                        put("playerRequest", player)
-                        put("disablePlayerResponse", false)
-                    },
-                    call.locale, call.auth,
-                ).root.at("playerResponse"),
-            )
+        val reelAnswer = if (!short) null else try {
+            client.post(
+                "reel/reel_item_watch",
+                buildJsonObject {
+                    put("playerRequest", player)
+                    put("disablePlayerResponse", false)
+                },
+                call.locale, call.auth,
+            ).root.at("playerResponse").takeIf { tracking(it) != null }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             android.util.Log.w("WatchHistory", "$videoId reel answer failed: ${e.javaClass.simpleName}")
             null
         }
-        val base = reel ?: tracking(client.post("player", player, call.locale, call.auth).root)
-            ?: throw AppError.Parse("playback-tracking")
+        val answer = reelAnswer ?: client.post("player", player, call.locale, call.auth).root
+        val base = tracking(answer) ?: throw AppError.Parse("playback-tracking")
         val cpn = buildString(16) { repeat(16) { append(CPN_ALPHABET[cpnRandom.nextInt(CPN_ALPHABET.length)]) } }
         val url = base.toHttpUrl().newBuilder()
             .setQueryParameter("ver", "2")
@@ -455,6 +501,33 @@ class InnerTubeProvider(
             .apply { if (short) setQueryParameter("el", "shortspage") }
             .build()
         android.util.Log.i("WatchHistory", "$videoId reported short=$short el=${url.queryParameter("el")}")
+        client.getText(url, call.locale, call.auth)
+        val watchtime = answer.path("playbackTracking", "videostatsWatchtimeUrl", "baseUrl").str ?: return null
+        val length = answer.path("videoDetails", "lengthSeconds").str?.toLongOrNull()
+        return WatchTracking(watchtime, cpn, length, short)
+    }
+
+    /**
+     * One watch-time report, as the web player sends them: the same nonce as the view, where playback is (`cmt`), the
+     * stretch heard since the last report (`st`/`et`), wall time since the view began (`rt`) and whether it is playing.
+     */
+    override suspend fun reportWatchtime(call: ProviderCall, tracking: WatchTracking, report: WatchtimeReport) {
+        requireAuth(call, "history")
+        fun s(v: Double) = java.math.BigDecimal(v).setScale(3, java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
+        val url = tracking.watchtimeUrl.toHttpUrl().newBuilder()
+            .setQueryParameter("ver", "2")
+            .setQueryParameter("cpn", tracking.cpn)
+            .setQueryParameter("cmt", s(report.positionSec))
+            .setQueryParameter("st", s(report.segmentStartSec))
+            .setQueryParameter("et", s(report.segmentEndSec))
+            .setQueryParameter("rt", s(report.elapsedSec))
+            .setQueryParameter("state", if (report.playing) "playing" else "paused")
+            .apply {
+                (tracking.lengthSeconds ?: report.lengthSec?.toLong())?.let { setQueryParameter("len", it.toString()) }
+                if (report.final) setQueryParameter("final", "1")
+                if (tracking.short) setQueryParameter("el", "shortspage")
+            }
+            .build()
         client.getText(url, call.locale, call.auth)
     }
 
@@ -619,11 +692,11 @@ class InnerTubeProvider(
     private fun channelTabKey(tab: kotlinx.serialization.json.JsonElement): String? {
         val path = tab.path("endpoint", "commandMetadata", "webCommandMetadata", "url").str
             ?.substringBefore('?')?.trimEnd('/')?.substringAfterLast('/') ?: return null
-        return when (path) { "streams" -> "livestreams"; "videos", "shorts", "playlists" -> path; else -> null }
+        return when (path) { "streams" -> "livestreams"; "community", "posts" -> "posts"; "videos", "shorts", "playlists" -> path; else -> null }
     }
 
     override suspend fun channelTab(call: ProviderCall, channelId: String, tab: String, continuation: String?): Page<FeedItem> {
-        require(tab in setOf("videos", "shorts", "livestreams", "playlists"))
+        require(tab in setOf("videos", "shorts", "livestreams", "playlists", "posts"))
         val result = if (continuation != null) page(browse(call, channelId, continuation)) else {
             val overview = browse(call, channelId, null)
             val endpoint = channelTabs(overview.root).firstOrNull { channelTabKey(it) == tab }
@@ -639,6 +712,7 @@ class InnerTubeProvider(
         return when (tab) {
             "shorts" -> result.copy(items = result.items.filter { it is VideoItem && it.isShort })
             "playlists" -> result.copy(items = result.items.filterIsInstance<vibe.tube.youtube.model.PlaylistItem>())
+            "posts" -> result.copy(items = result.items.filterIsInstance<vibe.tube.youtube.model.PostItem>())
             else -> result
         }
     }
@@ -715,6 +789,18 @@ class InnerTubeProvider(
     override suspend fun related(call: ProviderCall, continuation: String): Page<FeedItem> =
         page(client.post("next", buildJsonObject { put("continuation", continuation) }, call.locale, call.auth))
 
+    override suspend fun post(call: ProviderCall, postId: String, params: String?): vibe.tube.youtube.model.PostDetail {
+        val detailParams = params ?: client.post(
+            "navigation/resolve_url", buildJsonObject { put("url", "https://www.youtube.com/post/$postId") }, call.locale, call.auth,
+        ).root.firstObject("browseEndpoint")?.takeIf { it.at("browseId").str == vibe.tube.youtube.parser.PostParser.DETAIL_BROWSE_ID }
+            ?.at("params")?.str ?: throw AppError.Parse("post-url")
+        val root = browse(call, vibe.tube.youtube.parser.PostParser.DETAIL_BROWSE_ID, null, detailParams).root
+        return vibe.tube.youtube.parser.PostParser.parseDetail(root) ?: throw AppError.Parse("post-detail")
+    }
+
+    override suspend fun postComments(call: ProviderCall, continuation: String): CommentsPage =
+        CommentsParser.parse(browse(call, null, continuation).root)
+
     override suspend fun comments(call: ProviderCall, continuation: String): CommentsPage {
         val response = client.post("next", buildJsonObject { put("continuation", continuation) }, call.locale, call.auth)
         return CommentsParser.parse(response.root)
@@ -750,6 +836,49 @@ class InnerTubeProvider(
             else put("notificationsMenuRequestType", "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX")
         }
         return vibe.tube.youtube.parser.NotificationsParser.parse(client.post("notification/get_notification_menu", body, call.locale, call.auth).root)
+    }
+
+    override suspend fun liveChat(
+        call: ProviderCall,
+        continuation: String,
+        isReplay: Boolean,
+        playerOffsetMs: Long?,
+    ): vibe.tube.youtube.model.LiveChatPage {
+        if (isReplay) return fetchLiveChatReplay(call, continuation, playerOffsetMs)
+        val body = buildJsonObject { put("continuation", continuation) }
+        return try {
+            val response = client.post("live_chat/get_live_chat", body, call.locale, call.auth, skipLoggedOutCheck = true)
+            vibe.tube.youtube.parser.LiveChatParser.parsePage(response.root)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Past livestreams whose `/next` omitted `isReplay` reject `get_live_chat` with HTTP 400;
+            // fall back transparently to `get_live_chat_replay`.
+            try {
+                fetchLiveChatReplay(call, continuation, playerOffsetMs ?: 0L)
+            } catch (e2: kotlinx.coroutines.CancellationException) {
+                throw e2
+            } catch (_: Exception) {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun fetchLiveChatReplay(
+        call: ProviderCall,
+        continuation: String,
+        playerOffsetMs: Long?,
+    ): vibe.tube.youtube.model.LiveChatPage {
+        val body = buildJsonObject {
+            put("continuation", continuation)
+            if (playerOffsetMs != null) {
+                put("currentPlayerState", buildJsonObject {
+                    put("playerOffsetMs", playerOffsetMs.coerceAtLeast(0L).toString())
+                })
+            }
+        }
+        val response = client.post("live_chat/get_live_chat_replay", body, call.locale, call.auth, skipLoggedOutCheck = true)
+        return vibe.tube.youtube.parser.LiveChatParser.parsePage(response.root).copy(isReplay = true)
     }
 
     override suspend fun unseenNotificationCount(call: ProviderCall): Int {
@@ -941,6 +1070,7 @@ class InnerTubeProvider(
         private const val CHANNEL_REELS_PER_VISIT = 3
         private const val CHANNELS_PER_WALK = 4
         private const val CHANNEL_LANE_LOW = 4
+        private const val CHANNEL_REPEAT_PAGES = 4
         private const val CHANNEL_LIST_PAGES = 3
         private const val CHANNEL_ORDER_TTL_MS = 60 * 60_000L
 
@@ -967,9 +1097,11 @@ class InnerTubeProvider(
             ),
         )
 
-        private const val MIX_TOPICS = 8
+        private const val MIX_TOPICS = 3
         private const val MIX_PREFIX = "mix:"
         private const val MIX_SEPARATOR = "\u0001"
+        private const val FEED_LANE_TIMEOUT_MS = 4_500L
+        private const val VERIFY_IDENTITIES_TIMEOUT_MS = 800L
 
         private val TRENDING_QUERIES: Map<String, List<String>> = mapOf(
             "VN" to listOf(

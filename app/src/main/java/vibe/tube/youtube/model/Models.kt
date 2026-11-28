@@ -49,6 +49,8 @@ data class VideoItem(
     val channelBadge: ChannelBadge = ChannelBadge.None,
     val membersOnly: Boolean = false,
     val historyGroup: String? = null,
+    /** Where the account left off, as YouTube's own link to the video says (`watchEndpoint.startTimeSeconds`). */
+    val resumeSeconds: Int? = null,
 ) : FeedItem
 
 @Serializable
@@ -82,6 +84,34 @@ data class ChannelItem(
     val badge: ChannelBadge = ChannelBadge.None,
 ) : FeedItem
 
+/** A community post (YouTube calls them posts; formerly the Community tab), as a channel's Posts tab lists it. */
+@Serializable
+data class PostItem(
+    /** YouTube's post id, as in youtube.com/post/<id>. */
+    override val id: String,
+    val channelId: String?,
+    val channelName: String?,
+    val channelAvatar: String?,
+    val text: String,
+    val publishedText: String?,
+    val likeCountText: String?,
+    val commentCountText: String?,
+    /** Each attached image as its sizes, smallest to largest. */
+    val images: List<List<Thumb>> = emptyList(),
+    val video: VideoItem? = null,
+    val pollChoices: List<String> = emptyList(),
+    val pollVotesText: String? = null,
+    /** The `FEpost_detail` browse params that open this post with its comments. */
+    val detailParams: String? = null,
+    /** Whether the signed-in account likes the post, and the comment-action tokens that like and unlike it. */
+    val liked: Boolean = false,
+    val likeAction: String? = null,
+    val unlikeAction: String? = null,
+) : FeedItem
+
+/** One post opened on its own page, with the token of its comments. */
+data class PostDetail(val post: PostItem, val commentsToken: String?)
+
 data class HomeChip(val title: String, val browseId: String?, val params: String?, val continuation: String?, val selected: Boolean = false) {
     val key: String get() = listOf(browseId, params, continuation).joinToString("|")
 }
@@ -107,6 +137,8 @@ data class ContentLocale(val language: String, val region: String) {
 data class CommentSort(val title: String, val token: String, val selected: Boolean)
 
 data class TextLink(val start: Int, val end: Int, val url: String)
+
+data class TextEmoji(val start: Int, val end: Int, val url: String, val label: String)
 
 data class Comment(
     val id: String,
@@ -135,6 +167,7 @@ data class Comment(
     val authorBadge: ChannelBadge = ChannelBadge.None,
     val previewReplies: List<Comment> = emptyList(),
     val links: List<TextLink> = emptyList(),
+    val emojis: List<TextEmoji> = emptyList(),
 )
 
 data class CommentsPage(
@@ -184,6 +217,8 @@ sealed interface NotificationTarget {
     data class Video(val videoId: String, val startSeconds: Int? = null, val playlistId: String? = null, val commentId: String? = null, val openComments: Boolean = commentId != null) : NotificationTarget
     data class Channel(val channelId: String) : NotificationTarget
     data class Playlist(val playlistId: String) : NotificationTarget
+    /** A community post; [params] are its `FEpost_detail` browse params when the notification carried them. */
+    data class Post(val postId: String, val params: String? = null) : NotificationTarget
 
     fun toUrl(): String = when (this) {
         is Video -> buildString {
@@ -195,6 +230,7 @@ sealed interface NotificationTarget {
         }
         is Channel -> "https://www.youtube.com/channel/$channelId"
         is Playlist -> "https://www.youtube.com/playlist?list=$playlistId"
+        is Post -> "https://www.youtube.com/post/$postId"
     }
 
     companion object {
@@ -226,6 +262,7 @@ sealed interface NotificationTarget {
             }
             if (path.startsWith("/channel/")) id(path.split('/').getOrNull(2))?.takeIf { it.startsWith("UC") }?.let { return Channel(it) }
             if (path == "/playlist") id(query["list"])?.let { return Playlist(it) }
+            if (path.startsWith("/post/")) id(path.split('/').getOrNull(2))?.let { return Post(it) }
             return null
         }
 
@@ -272,9 +309,13 @@ data class WatchInfo(
                                                                                                                     
     val chapters: List<VideoChapter> = emptyList(),
     val descriptionLinks: List<TextLink> = emptyList(),
+    val liveChatToken: String? = null,
+    val liveChatFilters: List<LiveChatFilter> = emptyList(),
+    val liveChatIsReplay: Boolean = false,
 )
 
-data class VideoChapter(val startMs: Long, val title: String)
+/** A chapter as YouTube marks it; [thumbnails] are frames from the chapter's start, smallest to largest. */
+data class VideoChapter(val startMs: Long, val title: String, val thumbnails: List<Thumb> = emptyList())
 
 
 enum class SearchKind(val params: String?) {
@@ -342,3 +383,40 @@ data class ChannelDetail(
 )
 
 data class CommentAction(val params: String)
+
+enum class LiveChatBadge { Owner, Moderator, Member, Verified }
+
+data class LiveChatFilter(
+    val title: String,
+    val token: String,
+    val selected: Boolean = false,
+)
+
+data class LiveChatMessage(
+    val id: String,
+    val authorName: String,
+    val authorChannelId: String?,
+    val authorAvatar: String?,
+    val text: String,
+    val timestampText: String? = null,
+    val badges: List<LiveChatBadge> = emptyList(),
+    val emojis: List<TextEmoji> = emptyList(),
+    val superChatAmount: String? = null,
+    val accentColor: Long? = null,
+    val isMembership: Boolean = false,
+    val videoOffsetMs: Long? = null,
+)
+
+data class LiveChatPage(
+    val messages: List<LiveChatMessage> = emptyList(),
+    val deletedIds: Set<String> = emptySet(),
+    val continuation: String? = null,
+    val pollDelayMs: Long = DEFAULT_POLL_MS,
+    val filters: List<LiveChatFilter> = emptyList(),
+    val seekContinuation: String? = null,
+    val isReplay: Boolean = false,
+) {
+    companion object {
+        const val DEFAULT_POLL_MS = 5_000L
+    }
+}

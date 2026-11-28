@@ -89,6 +89,9 @@ class WebViewBotGuardRunner(context: Context) : BotGuardRunner {
             synchronized(this) { webView = view }
             view.settings.javaScriptEnabled = true
             view.settings.domStorageEnabled = true
+            view.settings.allowFileAccess = false
+            view.settings.allowContentAccess = false
+            view.settings.setGeolocationEnabled(false)
             view.addJavascriptInterface(bridge, "Bridge")
             view.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String?) {

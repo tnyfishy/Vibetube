@@ -1,17 +1,10 @@
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.AnnotationsKt
--keep,includedescriptorclasses class vibe.tube.**$$serializer { *; }
--keepclassmembers class vibe.tube.** {
-    *** Companion;
-}
--keepclasseswithmembers class vibe.tube.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
 -dontwarn org.bouncycastle.**
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
 
-# Reflectively loaded generated locale classes and JavaScript bindings.
+# Reflectively loaded generated locale classes and Rhino JS engine required by NewPipeExtractor.
 -keep class org.schabi.newpipe.extractor.timeago.patterns.** { *; }
 -keep class org.mozilla.javascript.** { *; }
 -keep class org.mozilla.classfile.** { *; }
@@ -20,3 +13,9 @@
 -dontwarn javax.script.**
 -dontwarn jdk.dynalink.**
 -dontwarn java.beans.**
+
+# QuickJS ships narrow consumer keep rules (QuickJs, QuickJsException, binding.*); suppress missing desktop warnings.
+-dontwarn com.dokar.quickjs.**
+-dontwarn org.chromium.net.**
+-dontwarn com.google.android.gms.net.**
+-keep class org.chromium.net.httpflags.** { *; }

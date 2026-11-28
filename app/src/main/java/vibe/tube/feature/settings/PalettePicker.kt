@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
@@ -66,10 +67,10 @@ fun PalettePicker(settings: AppSettings, onPick: (dynamic: Boolean, palette: App
             Modifier.selectableGroup().horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.lg, vertical = Spacing.sm),
             horizontalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
+            val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
             val tileFor: @Composable (AppPalette) -> Unit = { palette ->
                 val scheme = remember(palette) { paletteScheme(palette, dark = false) }
                 val dark = remember(palette) { paletteScheme(palette, dark = true) }
-                val isDark = androidx.compose.foundation.isSystemInDarkTheme()
                 val s = if (isDark) dark else scheme
                 PaletteTile(
                     label = stringResource(paletteName(palette)),
@@ -81,9 +82,8 @@ fun PalettePicker(settings: AppSettings, onPick: (dynamic: Boolean, palette: App
             tileFor(AppPalette.Vibe)
             if (dynamicAvailable) {
                 val context = androidx.compose.ui.platform.LocalContext.current
-                val isDarkNow = androidx.compose.foundation.isSystemInDarkTheme()
-                val colors = remember(isDarkNow) {
-                    if (isDarkNow) androidx.compose.material3.dynamicDarkColorScheme(context) else androidx.compose.material3.dynamicLightColorScheme(context)
+                val colors = remember(isDark) {
+                    if (isDark) androidx.compose.material3.dynamicDarkColorScheme(context) else androidx.compose.material3.dynamicLightColorScheme(context)
                 }
                 PaletteTile(
                     label = stringResource(R.string.palette_dynamic),

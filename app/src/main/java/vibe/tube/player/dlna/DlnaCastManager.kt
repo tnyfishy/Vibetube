@@ -433,7 +433,7 @@ object DlnaCastManager {
                 val hours = positionSeconds / 3600
                 val minutes = (positionSeconds % 3600) / 60
                 val seconds = positionSeconds % 60
-                val target = String.format("%02d:%02d:%02d", hours, minutes, seconds)
+                val target = String.format(java.util.Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
 
                 sendSoap(
                     device.avTransportUrl,

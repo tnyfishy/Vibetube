@@ -41,7 +41,7 @@ class NotificationsViewModel @Inject constructor(
         mutable.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
             runCatching { actions.notifications(null) }
-                .onSuccess { page -> mutable.value = NotificationsUiState(items = page.items, continuation = page.continuation, loading = false) }
+                .onSuccess { page -> mutable.update { NotificationsUiState(items = page.items, continuation = page.continuation, loading = false) } }
                 .onFailure { e ->
                     if (e is CancellationException) throw e
                     mutable.update { it.copy(loading = false, error = e) }
@@ -82,17 +82,17 @@ class NotificationBadgeViewModel @Inject constructor(
 
     fun refresh() {
         if (authState.value !is AuthState.Verified) {
-            mutable.value = 0
+            mutable.update { 0 }
             return
         }
         viewModelScope.launch {
             runCatching { actions.unseenNotificationCount() }
-                .onSuccess { mutable.value = it }
+                .onSuccess { count -> mutable.update { count } }
                 .onFailure { e -> if (e is CancellationException) throw e }
         }
     }
 
     fun clear() {
-        mutable.value = 0
+        mutable.update { 0 }
     }
 }

@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 @Serializable data class SearchRoute(val query: String = "")
 @Serializable data class PlaylistRoute(val id: String, val title: String? = null)
 @Serializable data class ChannelRoute(val id: String)
+@Serializable data class PostRoute(val id: String, val params: String? = null)
 @Serializable data object YoutubeHistoryRoute
 @Serializable data object LocalHistoryRoute
 @Serializable data object DownloadsRoute

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -19,12 +20,14 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.core.os.LocaleListCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
@@ -50,10 +53,44 @@ class MainActivity : AppCompatActivity() {
     @Inject lateinit var newVideoPoller: vibe.tube.notifications.NewVideoPoller
     @Inject lateinit var updatePoller: vibe.tube.update.UpdatePoller
     @Inject lateinit var updateNotifier: vibe.tube.update.UpdateNotifier
+    @Inject lateinit var youtubeResume: vibe.tube.data.repo.YouTubeResume
+
+    private var systemDark by mutableStateOf(false)
+
+    private fun readSystemDark(config: Configuration = resources.configuration): Boolean {
+        val mask = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return when (mask) {
+            Configuration.UI_MODE_NIGHT_YES -> true
+            Configuration.UI_MODE_NIGHT_NO -> false
+            else -> (application.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        systemDark = readSystemDark()
+        // Back in front: whatever was watched elsewhere since leads the mini player.
+        youtubeResume.refresh(maxAgeMs = 15_000L)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        systemDark = readSystemDark()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) systemDark = readSystemDark()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (SettingsRepository.readBootTheme(this) == ThemeMode.Amoled) {
-            window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        val bootTheme = SettingsRepository.readBootTheme(this)
+        systemDark = readSystemDark()
+        when (bootTheme) {
+            ThemeMode.Amoled -> window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+            ThemeMode.Dark -> window.setBackgroundDrawable(ColorDrawable(0xFF141218.toInt()))
+            ThemeMode.Light -> window.setBackgroundDrawable(ColorDrawable(Color.WHITE))
+            ThemeMode.System -> Unit
         }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -61,6 +98,7 @@ class MainActivity : AppCompatActivity() {
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
+        preferHighestRefreshRate()
 
         if (savedInstanceState == null) handleIntent(intent)
         lifecycleScope.launch {
@@ -95,15 +133,19 @@ class MainActivity : AppCompatActivity() {
         setContent {
             val appViewModel: AppViewModel = hiltViewModel()
             val settings by appViewModel.settings.collectAsStateWithLifecycle()
-            vibe.tube.ui.components.ThumbnailPreference.quality = settings.thumbnailQuality
+            androidx.compose.runtime.SideEffect {
+                vibe.tube.ui.components.ThumbnailPreference.quality = settings.thumbnailQuality
+            }
             val playerVisible by remember { controller.state.map { it.visible && !it.staged }.distinctUntilChanged() }.collectAsStateWithLifecycle(false)
             val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
                 if (granted) lifecycleScope.launch { settingsRepository.update { it.copy(notifyNewVideos = true) } }
             }
+            var notificationPrompted by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
             LaunchedEffect(playerVisible) {
-                if (playerVisible && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                if (playerVisible && !notificationPrompted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 ) {
+                    notificationPrompted = true
                     notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
@@ -117,6 +159,7 @@ class MainActivity : AppCompatActivity() {
                 fontStyle = fontStyle,
                 displayScale = settings.displayScale,
                 textScale = settings.textScale,
+                systemDarkOverride = systemDark,
             ) {
                 AppRoot(onEnterPip = if (supportsPip()) ::enterPip else null)
             }
@@ -152,15 +195,40 @@ class MainActivity : AppCompatActivity() {
             intent.action = null
             val target = vibe.tube.youtube.model.NotificationTarget.fromUrl(intent.dataString)
             if (target != null) {
+                val safeTitle = intent.getStringExtra(vibe.tube.notifications.NewVideoNotifier.EXTRA_TITLE)
+                    ?.trim()?.take(200)?.ifEmpty { null }
+                val rawThumb = intent.getStringExtra(vibe.tube.notifications.NewVideoNotifier.EXTRA_THUMBNAIL)
+                val safeThumb = rawThumb?.takeIf { it.startsWith("https://", ignoreCase = true) && it.length <= 2048 }
                 uiEvents.requestOpenTarget(
                     vibe.tube.feature.common.UiEvents.OpenTarget(
                         target,
-                        title = intent.getStringExtra(vibe.tube.notifications.NewVideoNotifier.EXTRA_TITLE),
-                        thumbnail = intent.getStringExtra(vibe.tube.notifications.NewVideoNotifier.EXTRA_THUMBNAIL),
+                        title = safeTitle,
+                        thumbnail = safeThumb,
                     ),
                 )
             } else {
                 uiEvents.requestOpenNotifications()
+            }
+        }
+    }
+
+    private fun preferHighestRefreshRate() {
+        runCatching {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            val currentMode = activeDisplay?.mode ?: return
+            val fastest = activeDisplay.supportedModes
+                .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            if (fastest.refreshRate > currentMode.refreshRate) {
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = fastest.modeId
+                    preferredRefreshRate = fastest.refreshRate
+                }
+            } else if (fastest.refreshRate >= 90f) {
+                window.attributes = window.attributes.apply {
+                    preferredRefreshRate = fastest.refreshRate
+                }
             }
         }
     }
@@ -176,7 +244,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePipParams(playing: Boolean) {
         if (!supportsPip()) return
-        runCatching { setPictureInPictureParams(pipParams(playing && settingsRepository.latest.value.pictureInPicture)) }
+        runCatching { setPictureInPictureParams(pipParams(playing && !settingsRepository.latest.value.listenOnly && settingsRepository.latest.value.pictureInPicture)) }
     }
 
     private fun enterPip() {
@@ -186,7 +254,7 @@ class MainActivity : AppCompatActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val s = controller.state.value
-        if (s.visible && s.expanded && s.isPlaying && settingsRepository.latest.value.pictureInPicture) enterPip()
+        if (s.visible && s.expanded && s.isPlaying && !settingsRepository.latest.value.listenOnly && settingsRepository.latest.value.pictureInPicture) enterPip()
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
@@ -229,6 +297,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        systemDark = readSystemDark(newConfig)
         // Rotating a phone to landscape while the player is open enters real fullscreen so the
         // system bars are hidden and the exit controls are wired to an actual fullscreen state.
         val s = controller.state.value
@@ -248,6 +317,11 @@ class MainActivity : AppCompatActivity() {
     private fun applyFullscreen(fullscreen: Boolean) {
         val leaving = wasFullscreen && !fullscreen
         wasFullscreen = fullscreen
+        // Entering and leaving fullscreen turns the screen; a cross-fade between the two layouts reads as one smooth
+        // change, where the default rotation spins a snapshot of the old layout and then jumps to the new one.
+        window.attributes = window.attributes.apply {
+            rotationAnimation = android.view.WindowManager.LayoutParams.ROTATION_ANIMATION_CROSSFADE
+        }
         val insets = WindowInsetsControllerCompat(window, window.decorView)
         if (fullscreen) {
             releasePortraitHold()

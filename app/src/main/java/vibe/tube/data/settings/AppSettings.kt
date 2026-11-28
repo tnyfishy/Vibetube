@@ -141,21 +141,27 @@ data class AppSettings(
     val navBarHeight: Int = NAV_HEIGHT_DEFAULT,
     val navIconSize: Int = NAV_ICON_DEFAULT,
     val navFloating: Boolean = false,
-    val navBlur: Boolean = false,
+    val navBlur: Boolean = true,
     val backgroundPlayback: Boolean = true,
+    /** Plays only the sound: no video is fetched, the player shows the thumbnail. Live streams keep their picture. */
+    val listenOnly: Boolean = false,
                                                         
     val seekSeconds: Int = 10,
     val pictureInPicture: Boolean = false,
                                                                                                       
     val subtitlesEnabled: Boolean = false,
     val subtitleLanguage: String = SYSTEM,
+    /** With AI on, subtitles in another language are translated into the viewer's as the video plays. */
+    val captionAi: Boolean = true,
+    /** Shows both AI translated subtitles and the original text together. */
+    val captionBilingual: Boolean = false,
                                                
     val subtitleSize: Int = 100,
     val subtitleColor: SubtitleColor = SubtitleColor.White,
     val subtitleBackground: SubtitleBackground = SubtitleBackground.Semi,
     val saveLocalHistory: Boolean = true,
-    val privateMode: Boolean = false,
     val hideShorts: Boolean = false,
+    val aiEnabled: Boolean = false,
                                                                                                                           
     val notifyNewVideos: Boolean = false,
                                                                                               
@@ -176,7 +182,7 @@ data class AppSettings(
     fun appLanguage(device: Locale = Locale.getDefault()): String =
         if (uiLanguage == SYSTEM) device.language.ifBlank { "en" } else uiLanguage
 
-    val recordsLocalHistory: Boolean get() = saveLocalHistory && !privateMode
+    val recordsLocalHistory: Boolean get() = saveLocalHistory
 
     val hiddenChannelIds: Set<String> get() = hiddenChannels.mapTo(HashSet()) { it.substringBefore('|') }
 

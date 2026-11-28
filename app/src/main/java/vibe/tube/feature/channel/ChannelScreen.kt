@@ -28,7 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import vibe.tube.R
 import vibe.tube.feature.home.ChannelVideosViewModel
@@ -55,7 +55,7 @@ fun ChannelScreen(
     val sort by viewModel.sort.collectAsStateWithLifecycle()
     val tab by viewModel.tab.collectAsStateWithLifecycle()
     androidx.compose.runtime.LaunchedEffect(detail.detail?.contentTabs) {
-        val available = detail.detail?.contentTabs.orEmpty()
+        val available = detail.detail?.contentTabs.orEmpty().let { if (it.isEmpty()) it else withPosts(it) }
         if (available.isNotEmpty() && tab != "about" && tab !in available) viewModel.setTab(available.first())
     }
     var showAvatar by remember { mutableStateOf(false) }
@@ -107,7 +107,7 @@ fun ChannelScreen(
                                 d?.name.orEmpty(),
                                 d?.badge ?: vibe.tube.youtube.model.ChannelBadge.None,
                                 emptyList(),
-                                style = MaterialTheme.typography.titleLarge,
+                                style = MaterialTheme.typography.headlineSmallEmphasized,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 2,
                             )
@@ -125,12 +125,12 @@ fun ChannelScreen(
                     }
                 }
                 run {
-                    val tabs = detail.detail?.contentTabs.orEmpty().ifEmpty { listOf("videos") } + "about"
+                    val tabs = withPosts(detail.detail?.contentTabs.orEmpty().ifEmpty { listOf("videos") }) + "about"
                     item(key = "channel-tabs", span = { GridItemSpan(maxLineSpan) }) {
-                        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = tabs.indexOf(tab).coerceAtLeast(0), edgePadding = 0.dp) {
+                        androidx.compose.material3.PrimaryScrollableTabRow(selectedTabIndex = tabs.indexOf(tab).coerceAtLeast(0), edgePadding = 0.dp) {
                             tabs.forEach { item ->
                                 androidx.compose.material3.Tab(selected = item == tab, onClick = { viewModel.setTab(item) }, text = {
-                                    Text(stringResource(when (item) { "about" -> R.string.channel_tab_about; "shorts" -> R.string.channel_tab_shorts; "livestreams" -> R.string.channel_tab_live; "playlists" -> R.string.channel_tab_playlists; else -> R.string.channel_tab_videos }))
+                                    Text(stringResource(when (item) { "about" -> R.string.channel_tab_about; "shorts" -> R.string.channel_tab_shorts; "livestreams" -> R.string.channel_tab_live; "playlists" -> R.string.channel_tab_playlists; "posts" -> R.string.channel_tab_posts; else -> R.string.channel_tab_videos }))
                                 })
                             }
                         }
@@ -138,25 +138,21 @@ fun ChannelScreen(
                 }
                 item(key = "channel-sort", span = { GridItemSpan(maxLineSpan) }) {
                   vibe.tube.ui.components.ExpandingSection(visible = tab == "videos") {
-                    Row(Modifier.padding(bottom = Spacing.sm), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                        for (option in vibe.tube.youtube.model.ChannelSort.entries) {
-                            FilterChip(
-                                selected = sort == option,
-                                onClick = { viewModel.setSort(option) },
-                                label = {
-                                    Text(
-                                        stringResource(
-                                            when (option) {
-                                                vibe.tube.youtube.model.ChannelSort.Latest -> R.string.channel_sort_latest
-                                                vibe.tube.youtube.model.ChannelSort.Popular -> R.string.channel_sort_popular
-                                                vibe.tube.youtube.model.ChannelSort.Oldest -> R.string.channel_sort_oldest
-                                            },
-                                        ),
-                                    )
+                    vibe.tube.ui.components.ConnectedChoiceGroup(
+                        options = vibe.tube.youtube.model.ChannelSort.entries.toList(),
+                        selected = sort,
+                        onSelect = viewModel::setSort,
+                        label = { option ->
+                            stringResource(
+                                when (option) {
+                                    vibe.tube.youtube.model.ChannelSort.Latest -> R.string.channel_sort_latest
+                                    vibe.tube.youtube.model.ChannelSort.Popular -> R.string.channel_sort_popular
+                                    vibe.tube.youtube.model.ChannelSort.Oldest -> R.string.channel_sort_oldest
                                 },
                             )
-                        }
-                    }
+                        },
+                        modifier = Modifier.padding(bottom = Spacing.sm),
+                    )
                   }
                 }
                 if (tab == "about") item(key = "channel-about", span = { GridItemSpan(maxLineSpan) }) {
@@ -182,3 +178,9 @@ fun ChannelScreen(
     }
     }
 }
+
+/**
+ * The channel's tabs with Posts among them. The public extractor that often names a channel's tabs knows no Posts tab,
+ * so it is always offered, after the video tabs; a channel without posts shows it empty.
+ */
+private fun withPosts(tabs: List<String>): List<String> = if ("posts" in tabs) tabs else tabs + "posts"

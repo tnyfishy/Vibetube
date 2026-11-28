@@ -40,9 +40,11 @@ import vibe.tube.data.repo.FeedRepository
 import vibe.tube.data.repo.LocalHistoryRepository
 import vibe.tube.data.repo.RoomFeedCache
 import vibe.tube.data.settings.SettingsRepository
+import vibe.tube.network.CloudflareDns
 import vibe.tube.network.InnerTubeClient
 import vibe.tube.youtube.InnerTubeProvider
 import vibe.tube.youtube.YouTubeProvider
+import vibe.tube.youtube.player.KidsChannelStore
 import vibe.tube.youtube.player.StreamResolver
 import vibe.tube.youtube.potoken.NewPipePoTokenBridge
 import vibe.tube.youtube.potoken.PoTokenMinter
@@ -86,6 +88,7 @@ object AppModule {
     @Provides
     @Singleton
     fun okHttp(): OkHttpClient = OkHttpClient.Builder()
+        .dns(CloudflareDns.create())
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .callTimeout(60, TimeUnit.SECONDS)
@@ -94,7 +97,18 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun innerTube(http: OkHttpClient, json: Json, clock: Clock): InnerTubeClient = InnerTubeClient(http, json, clock)
+    fun innerTube(@ApplicationContext context: Context, http: OkHttpClient, json: Json, clock: Clock): InnerTubeClient {
+        val prefs = context.getSharedPreferences("vibetube_visitor", Context.MODE_PRIVATE)
+        val store = object : vibe.tube.network.VisitorStore {
+            override fun read(): String? = prefs.getString("guest_visitor_data", null)
+            override fun write(value: String?) {
+                prefs.edit().apply {
+                    if (value == null) remove("guest_visitor_data") else putString("guest_visitor_data", value)
+                }.apply()
+            }
+        }
+        return InnerTubeClient(http, json, clock, visitorStore = store)
+    }
 
     @Provides
     @Singleton
@@ -136,12 +150,15 @@ object AppModule {
         http: OkHttpClient,
         clock: Clock,
         @ApplicationScope scope: CoroutineScope,
-    ): PoTokenMinter = PoTokenSession(
-        http.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).build(),
-        WebViewBotGuardRunner(context),
-        clock,
-        scope,
-    )
+    ): PoTokenMinter {
+        vibe.tube.youtube.player.ClientUserAgents.installWebViewUserAgent(context)
+        return PoTokenSession(
+            http.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).build(),
+            WebViewBotGuardRunner(context),
+            clock,
+            scope,
+        )
+    }
 
     @Provides
     @Singleton
@@ -157,8 +174,32 @@ object AppModule {
         vibe.tube.youtube.cipher.CipherHttp.install(http)
         vibe.tube.youtube.cipher.CipherDeobfuscator.initialize(context)
         vibe.tube.youtube.cipher.PipePipeNsigDecoder.initialize(context)
+        val kidsPrefs = context.getSharedPreferences("vibetube_kids_channels", Context.MODE_PRIVATE)
+        val kidsStore = object : KidsChannelStore {
+            override fun read(): Set<String> = kidsPrefs.getStringSet("channels", emptySet()).orEmpty()
+            override fun write(channels: Set<String>) {
+                kidsPrefs.edit().putStringSet("channels", channels.toSet()).apply()
+            }
+        }
+        val tokenModeStore = object : vibe.tube.youtube.player.WebTokenModeStore {
+            override fun read(): String? = kidsPrefs.getString("web_token_mode", null)
+            override fun write(mode: String?) {
+                kidsPrefs.edit().apply {
+                    if (mode == null) remove("web_token_mode") else putString("web_token_mode", mode)
+                }.apply()
+            }
+        }
+        val resolver = StreamResolver(
+            client,
+            clock,
+            fallback = { id, locale -> extractor.media(id, locale) },
+            poTokens = poTokens,
+            kidsChannelStore = kidsStore,
+            webTokenModeStore = tokenModeStore,
+        )
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) { vibe.tube.youtube.cipher.CipherDeobfuscator.warmUp() }
         scope.launch(kotlinx.coroutines.Dispatchers.IO) { vibe.tube.youtube.cipher.PipePipeNsigDecoder.warmUp() }
-        val resolver = StreamResolver(client, clock, fallback = { id, locale -> extractor.media(id, locale) }, poTokens = poTokens)
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) { resolver.warmUp() }
         // The fallback extractor sends the same kind of proof, minted for the visitor it reports.
         YoutubeStreamExtractor.setPoTokenProvider(NewPipePoTokenBridge(poTokens, { resolver.visitorData() }))
         poTokens.warmUp()
@@ -247,8 +288,8 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun feedRepository(provider: YouTubeProvider, env: FeedEnvironment, history: LocalHistoryRepository): FeedRepository =
-        FeedRepository(provider, env, history)
+    fun feedRepository(provider: YouTubeProvider, env: FeedEnvironment, history: LocalHistoryRepository, seenShorts: vibe.tube.data.repo.SeenShorts): FeedRepository =
+        FeedRepository(provider, env, history, seenShorts)
 
     @Provides
     @Singleton

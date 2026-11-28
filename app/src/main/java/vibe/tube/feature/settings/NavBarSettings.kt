@@ -12,21 +12,21 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Slider
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ToggleButton
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,7 +59,7 @@ fun NavBarSheet(settings: AppSettings, onChange: (AppSettings.() -> AppSettings)
     var floating by remember { mutableStateOf(settings.navFloating) }
     var blur by remember { mutableStateOf(settings.navBlur) }
     var selected by remember { mutableIntStateOf(0) }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = vibe.tube.ui.components.rememberVibeBottomSheetState(skipPartiallyExpanded = true)
 
     fun finish() {
         onChange { copy(navHideLabels = hideLabels, navBarHeight = height, navIconSize = icon, navFloating = floating, navBlur = blur) }
@@ -80,20 +80,53 @@ fun NavBarSheet(settings: AppSettings, onChange: (AppSettings.() -> AppSettings)
                 Modifier.padding(horizontal = Spacing.lg),
             )
 
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = Spacing.lg)) {
-                SegmentedButton(selected = !floating, onClick = { floating = false }, shape = SegmentedButtonDefaults.itemShape(0, 2)) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = Spacing.lg),
+                horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+            ) {
+                ToggleButton(
+                    checked = !floating,
+                    onCheckedChange = { if (it) floating = false },
+                    shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                    modifier = Modifier.weight(1f).semantics { role = Role.RadioButton },
+                ) {
                     Text(stringResource(R.string.settings_navbar_docked))
                 }
-                SegmentedButton(selected = floating, onClick = { floating = true }, shape = SegmentedButtonDefaults.itemShape(1, 2)) {
+                ToggleButton(
+                    checked = floating,
+                    onCheckedChange = { if (it) floating = true },
+                    shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                    modifier = Modifier.weight(1f).semantics { role = Role.RadioButton },
+                ) {
                     Text(stringResource(R.string.settings_navbar_floating))
                 }
             }
-            ToggleLine(stringResource(R.string.settings_navbar_hide_labels), null, hideLabels) { hideLabels = it }
-            ToggleLine(
-                stringResource(R.string.settings_navbar_blur),
-                stringResource(if (glassSupported) R.string.settings_navbar_blur_desc else R.string.settings_navbar_blur_unsupported),
-                blur,
-            ) { blur = it }
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = Spacing.lg),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+            ) {
+                SegmentedListItem(
+                    checked = hideLabels,
+                    onCheckedChange = { hideLabels = it },
+                    shapes = vibe.tube.ui.components.vibeSegmentedShapes(0, 2),
+                    colors = vibe.tube.ui.components.vibeSwitchRowColors(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    trailingContent = { Switch(checked = hideLabels, onCheckedChange = null) },
+                ) {
+                    Text(stringResource(R.string.settings_navbar_hide_labels))
+                }
+                SegmentedListItem(
+                    checked = blur,
+                    onCheckedChange = { blur = it },
+                    shapes = vibe.tube.ui.components.vibeSegmentedShapes(1, 2),
+                    colors = vibe.tube.ui.components.vibeSwitchRowColors(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    supportingContent = {
+                        Text(stringResource(if (glassSupported) R.string.settings_navbar_blur_desc else R.string.settings_navbar_blur_unsupported))
+                    },
+                    trailingContent = { Switch(checked = blur, onCheckedChange = null) },
+                ) {
+                    Text(stringResource(R.string.settings_navbar_blur))
+                }
+            }
             ValueSlider(stringResource(R.string.settings_navbar_height), height, AppSettings.NAV_HEIGHT_RANGE) { height = it }
             ValueSlider(stringResource(R.string.settings_navbar_icon), icon, AppSettings.NAV_ICON_RANGE) { icon = it }
             OutlinedButton(
@@ -153,30 +186,13 @@ private fun NavBarPreview(appearance: NavBarAppearance, selected: Int, onSelect:
 }
 
 @Composable
-private fun ToggleLine(title: String, summary: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .selectable(checked, role = Role.Switch) { onChange(!checked) }
-            .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            if (summary != null) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = checked, onCheckedChange = null)
-    }
-}
-
-@Composable
 private fun ValueSlider(label: String, value: Int, range: IntRange, onChange: (Int) -> Unit) {
     Column(Modifier.padding(horizontal = Spacing.lg)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, style = MaterialTheme.typography.titleSmall)
             Text("$value dp", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
         }
-        Slider(
+        vibe.tube.ui.components.VibeSlider(
             value = value.toFloat(),
             onValueChange = { onChange(kotlin.math.round(it).toInt()) },
             valueRange = range.first.toFloat()..range.last.toFloat(),

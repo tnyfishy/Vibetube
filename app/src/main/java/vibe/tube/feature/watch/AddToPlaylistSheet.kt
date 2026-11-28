@@ -27,7 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -73,11 +73,11 @@ class AddToPlaylistViewModel @Inject constructor(
     fun load(id: String) {
         if (videoId == id && mutable.value.options.isNotEmpty()) return
         videoId = id
-        mutable.value = AddToPlaylistState()
+        mutable.update { AddToPlaylistState() }
         viewModelScope.launch {
             runCatching { actions.playlistsForVideo(id) }
-                .onSuccess { list -> mutable.value = AddToPlaylistState(loading = false, options = list) }
-                .onFailure { e -> mutable.value = AddToPlaylistState(loading = false, error = e) }
+                .onSuccess { list -> mutable.update { AddToPlaylistState(loading = false, options = list) } }
+                .onFailure { e -> mutable.update { AddToPlaylistState(loading = false, error = e) } }
         }
     }
 
@@ -121,7 +121,7 @@ fun AddToPlaylistSheet(video: VideoItem, onDismiss: () -> Unit, onLogin: () -> U
     val state by viewModel.state.collectAsStateWithLifecycle()
     var creating by remember { mutableStateOf(false) }
     LaunchedEffect(video.id) { viewModel.load(video.id) }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = vibe.tube.ui.components.rememberVibeBottomSheetState(skipPartiallyExpanded = false)) {
         Column(Modifier.navigationBarsPadding().padding(bottom = Spacing.lg)) {
             Text(
                 stringResource(R.string.action_save_to_playlist),
@@ -149,7 +149,7 @@ fun AddToPlaylistSheet(video: VideoItem, onDismiss: () -> Unit, onLogin: () -> U
                 }
                 else -> {
                     LazyColumn(Modifier.weight(1f, fill = false)) {
-                        items(state.options, key = { it.playlistId }) { option ->
+                        items(state.options, key = { it.playlistId }, contentType = { "playlist_option" }) { option ->
                             Row(
                                 Modifier
                                     .fillMaxWidth()

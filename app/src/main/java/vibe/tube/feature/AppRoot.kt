@@ -25,7 +25,6 @@ import vibe.tube.ui.components.EmphasizedDecelerate
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.composed
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import kotlin.math.roundToInt
@@ -86,7 +85,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -164,7 +163,7 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
     val nav = rememberNavController()
     val context = LocalContext.current
     val controller = appViewModel.playerController
-    val playerState by remember { controller.state.map { PlayerFlags(it.visible, it.expanded, it.fullscreen, it.inPip) }.distinctUntilChanged() }
+    val playerState by remember { controller.state.map { PlayerFlags(it.visible, it.expanded, it.fullscreen, it.inPip, it.staged) }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(initialValue = PlayerFlags())
     val playingVideo by remember { controller.state.map { it.isPlaying && it.visible }.distinctUntilChanged() }.collectAsStateWithLifecycle(false)
     val playingShort by remember { appViewModel.shortsPlayer.state.map { it.playing }.distinctUntilChanged() }.collectAsStateWithLifecycle(false)
@@ -175,13 +174,23 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
     }
     val settings by appViewModel.settings.collectAsStateWithLifecycle()
     val watchProgress = appViewModel.watchProgress.collectAsStateWithLifecycle()
-    val tabs = remember(settings.hideShorts) { if (settings.hideShorts) allTabs.filter { it.route != ShortsRoute } else allTabs }
+    val tabs = remember(settings.hideShorts) {
+        if (settings.hideShorts) allTabs.filter { it.route != ShortsRoute } else allTabs
+    }
     val avatarUrl by appViewModel.avatarUrl.collectAsStateWithLifecycle()
     val saveTarget by appViewModel.events.saveTarget.collectAsStateWithLifecycle()
     val downloadTarget by appViewModel.events.downloadTarget.collectAsStateWithLifecycle()
     val downloadVideoOnly by appViewModel.events.downloadVideoOnly.collectAsStateWithLifecycle()
     val backStack by nav.currentBackStackEntryAsState()
     val destination = backStack?.destination
+    androidx.compose.runtime.DisposableEffect(nav, appViewModel.shortsPlayer) {
+        val listener = androidx.navigation.NavController.OnDestinationChangedListener { _, target, _ ->
+            appViewModel.shortsPlayer.setTabActive(target.hasRoute(ShortsRoute::class))
+        }
+        appViewModel.shortsPlayer.setTabActive(nav.currentDestination?.hasRoute(ShortsRoute::class) == true)
+        nav.addOnDestinationChangedListener(listener)
+        onDispose { nav.removeOnDestinationChangedListener(listener); appViewModel.shortsPlayer.setTabActive(false) }
+    }
     val onTopLevel = tabs.any { destination?.hasRoute(it.route::class) == true }
     val onSearch = destination?.hasRoute(SearchRoute::class) == true
     
@@ -231,7 +240,10 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
 
     val goToTab = remember(nav) {
         { tab: Tab ->
-            if (tab.route != ShortsRoute) appViewModel.shortsPlayer.pause()
+            if (tab.route != ShortsRoute) {
+                appViewModel.shortsPlayer.setTabActive(false)
+                appViewModel.shortsPlayer.clearPick()
+            }
             val startRoute = nav.graph.findStartDestination()
             val onStart = tab.route::class.let { cls -> startRoute.hasRoute(cls) }
             if (onStart) {
@@ -263,6 +275,12 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
                     goToTab(allTabs.first { it.route == ShortsRoute })
                 } else controller.play(video, queue)
             }
+            override fun likePost(post: vibe.tube.youtube.model.PostItem, like: Boolean, onResult: (Boolean) -> Unit) =
+                appViewModel.likePost(post, like, onResult)
+            override fun openPost(postId: String, params: String?) {
+                controller.collapse()
+                nav.navigate(vibe.tube.feature.nav.PostRoute(postId, params))
+            }
             override fun openChannel(channelId: String) {
                 controller.collapse()
                 nav.navigate(ChannelRoute(channelId))
@@ -287,6 +305,9 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
             override fun playMix(mix: vibe.tube.youtube.model.PlaylistItem) = controller.playMix(mix)
             override fun hideChannel(video: VideoItem) = appViewModel.hideChannel(video)
             override fun download(video: VideoItem) = appViewModel.events.requestDownload(video)
+            override fun preload(video: VideoItem) = controller.preloadTouchDown(video)
+            override fun cancelPreload(videoId: String) = controller.cancelPreloadTouchDown(videoId)
+            override fun preloadVisible(videos: List<VideoItem>) = controller.preloadVisible(videos)
         }
     }
 
@@ -302,7 +323,10 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
     val classicPlayer = vibe.tube.feature.watch.usesClassicPlayer(playerState.fullscreen, playerState.inPip, windowConfig.screenWidthDp, windowConfig.screenHeightDp)
     var contentBottomPx by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val miniVisible = playerState.visible && !playerState.inPip
-    val miniPadding = if (miniVisible) (windowConfig.screenWidthDp * vibe.tube.feature.watch.MINI_WIDTH_FRACTION * 9f / 16f).dp + 20.dp else 0.dp
+    val miniPadding = when {
+        !miniVisible -> 0.dp
+        else -> (windowConfig.screenWidthDp * vibe.tube.feature.watch.MINI_WIDTH_FRACTION * 9f / 16f).dp + 20.dp
+    }
 
     val hiddenIds = remember(settings.hiddenChannels)  { settings.hiddenChannelIds }
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -310,7 +334,7 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
     val isBar = showNav && narrow
     val barOut = androidx.compose.animation.core.animateFloatAsState(
         targetValue = if (showNav) 0f else 1f,
-        animationSpec = androidx.compose.animation.core.tween(320, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+        animationSpec = vibe.tube.ui.theme.VibeMotion.fastSpatial(),
         label = "barOut",
     )
     val onSettings = destination?.hasRoute(SettingsRoute::class) == true
@@ -337,14 +361,14 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
         val h = if (homeTab || !showNav) max(hide, barOut.value) else barOut.value
         max(barFullPx * (1f - h), navInset.toFloat()).roundToInt()
     }
-    val miniAway = onSettings || destination?.hasRoute(ShortsRoute::class) == true || destination?.hasRoute(LoginRoute::class) == true
+    val miniAway = onSettings || (onSearch && playerState.staged) || destination?.hasRoute(ShortsRoute::class) == true || destination?.hasRoute(LoginRoute::class) == true
     val scrubThumb = remember { vibe.tube.ui.components.ScrubThumbState() }
     val welcomePrefs =androidx.compose.ui.platform.LocalContext.current.getSharedPreferences("app_state", android.content.Context.MODE_PRIVATE)
     val welcomeSeen = remember {
         val seen = welcomePrefs.getBoolean("brand_welcome_seen_v4", false)
         seen
     }
-    CompositionLocalProvider(vibe.tube.ui.components.LocalScrubThumb provides scrubThumb, vibe.tube.feature.watch.LocalCurrentUserAvatar provides avatarUrl, vibe.tube.feature.watch.LocalMediaSeek provides controller::seekTo, LocalVideoActions provides actions, vibe.tube.feature.watch.LocalCommentTranslator provides appViewModel.commentTranslator, vibe.tube.feature.watch.LocalSeekSeconds provides settings.seekSeconds, vibe.tube.feature.watch.LocalSubtitleStyle provides vibe.tube.feature.watch.SubtitleStyle(settings.subtitleSize, settings.subtitleColor, settings.subtitleBackground), vibe.tube.feature.watch.LocalFullscreenGestures provides settings.fullscreenGestures, vibe.tube.feature.watch.LocalFullscreenSwipeToggle provides settings.fullscreenSwipeToggle, LocalMiniPlayerPadding provides (miniPadding + homeFeedPadding), vibe.tube.ui.components.LocalHiddenChannels provides hiddenIds, vibe.tube.ui.components.LocalWatchProgress provides watchProgress) {
+    CompositionLocalProvider(vibe.tube.ui.components.LocalAppSnackbar provides snackbar, vibe.tube.ui.components.LocalScrubThumb provides scrubThumb, vibe.tube.feature.watch.LocalCurrentUserAvatar provides avatarUrl, vibe.tube.feature.watch.LocalMediaSeek provides controller::seekTo, LocalVideoActions provides actions, vibe.tube.ui.components.LocalAiEnabled provides settings.aiEnabled, vibe.tube.feature.watch.LocalCommentTranslator provides appViewModel.commentTranslator, vibe.tube.feature.watch.LocalSeekSeconds provides settings.seekSeconds, vibe.tube.feature.watch.LocalListenOnly provides settings.listenOnly, vibe.tube.feature.watch.LocalCaptionAi provides settings.captionAi, vibe.tube.feature.watch.LocalCaptionBilingual provides settings.captionBilingual, vibe.tube.feature.watch.LocalSubtitleStyle provides vibe.tube.feature.watch.SubtitleStyle(settings.subtitleSize, settings.subtitleColor, settings.subtitleBackground), vibe.tube.feature.watch.LocalFullscreenGestures provides settings.fullscreenGestures, vibe.tube.feature.watch.LocalFullscreenSwipeToggle provides settings.fullscreenSwipeToggle, LocalMiniPlayerPadding provides (miniPadding + homeFeedPadding), vibe.tube.ui.components.LocalHiddenChannels provides hiddenIds, vibe.tube.ui.components.LocalWatchProgress provides watchProgress) {
       vibe.tube.feature.welcome.StartRevealHost(
         showStart = !welcomeSeen,
         startScreen = { onStart, buttonModifier, enabled -> vibe.tube.feature.welcome.WelcomeScreen(onStart, buttonModifier, enabled) },
@@ -353,7 +377,7 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
             welcomePrefs.edit().putBoolean("brand_welcome_seen_v4", true).putBoolean("welcome_seen", true).apply()
         },
       ) {
-        Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black).onSizeChanged { rootHeightPx = it.height }) {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceDim).onSizeChanged { rootHeightPx = it.height }) {
             NavigationSuiteScaffold(
                 layoutType = if (isBar) NavigationSuiteType.None else suiteType,
                 navigationSuiteItems = {
@@ -400,7 +424,17 @@ fun AppRoot(onEnterPip: (() -> Unit)?, appViewModel: AppViewModel = hiltViewMode
                         )
                     }
                     if (narrow) {
-                        val entries = tabs.map { vibe.tube.ui.components.NavBarEntry(stringResource(it.label), it.icon, it.iconSelected, if (it.icon == VIcon.Shorts) vibe.tube.ui.components.SHORTS_ICON_SCALE else 1f) }
+                        val tabLabels = tabs.map { stringResource(it.label) }
+                        val entries = remember(tabs, tabLabels) {
+                            tabs.mapIndexed { idx, tab ->
+                                vibe.tube.ui.components.NavBarEntry(
+                                    tabLabels[idx],
+                                    tab.icon,
+                                    tab.iconSelected,
+                                    if (tab.icon == VIcon.Shorts) vibe.tube.ui.components.SHORTS_ICON_SCALE else 1f,
+                                )
+                            }
+                        }
                         vibe.tube.ui.components.NavBar(
                             entries,
                             selectedIndex = tabs.indexOfFirst { destination?.hasRoute(it.route::class) == true },
@@ -468,10 +502,10 @@ private fun AppNavHost(nav: androidx.navigation.NavHostController, appViewModel:
     val authState by appViewModel.authState.collectAsStateWithLifecycle()
     val isGuest = authState is vibe.tube.account.AuthState.Guest
     val reduced = LocalReducedMotion.current
-    val enterSpec = tween<IntOffset>(300, easing = EmphasizedDecelerate)
-    val exitSpec = tween<IntOffset>(220, easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f))
-    val fadeInSpec = tween<Float>(180, easing = LinearOutSlowInEasing)
-    val fadeOutSpec = tween<Float>(120, easing = LinearEasing)
+    val enterSpec = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+    val exitSpec = MaterialTheme.motionScheme.fastSpatialSpec<IntOffset>()
+    val fadeInSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    val fadeOutSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
 
     fun tabIndex(d: NavDestination): Int = allTabs.indexOfFirst { d.hasRoute(it.route::class) }
     fun isSearch(d: NavDestination) = d.hasRoute(SearchRoute::class)
@@ -496,7 +530,9 @@ private fun AppNavHost(nav: androidx.navigation.NavHostController, appViewModel:
         val from = tabIndex(initial)
         val to = tabIndex(target)
         return when {
-            isSearch(initial) || isSearch(target) -> ExitTransition.None
+            // Stays put underneath (an invisible fade only keeps it there) while the search field grows out of it.
+            isSearch(target) -> fadeOut(tween(500), targetAlpha = 0.999f)
+            isSearch(initial) -> ExitTransition.None
             from >= 0 && to >= 0 -> {
                 val dir = if (to > from) 1 else -1
                 slideOutHorizontally(exitSpec) { -dir * it / 4 } + fadeOut(fadeOutSpec)
@@ -572,6 +608,7 @@ private fun AppNavHost(nav: androidx.navigation.NavHostController, appViewModel:
                     }
                 }
                 page<ChannelRoute> { ChannelScreen(onBack = { nav.popBackStack() }, onLogin = { nav.navigate(LoginRoute) }) }
+                page<vibe.tube.feature.nav.PostRoute> { vibe.tube.feature.post.PostScreen(onBack = { nav.popBackStack() }, onLogin = { nav.navigate(LoginRoute) }) }
                 page<YoutubeHistoryRoute> {
                     CompositionLocalProvider(LocalQueueMode provides true) {
                         YoutubeHistoryScreen(onBack = { nav.popBackStack() }, onLogin = { nav.navigate(LoginRoute) })
@@ -630,20 +667,44 @@ private inline fun <reified T : Any> NavGraphBuilder.page(
     }
 }
 
-private fun Modifier.tabSwipe(enabled: Boolean, onSwipe: (direction: Int) -> Unit): Modifier = composed {
-    val currentEnabled by rememberUpdatedState(enabled)
-    val currentSwipe by rememberUpdatedState(onSwipe)
-    val threshold = with(LocalDensity.current) { 72.dp.toPx() }
-    pointerInput(Unit) {
-        var total = 0f
-        detectHorizontalDragGestures(
-            onDragStart = { total = 0f },
-            onDragEnd = {
-                if (currentEnabled && abs(total) > threshold) currentSwipe(if (total < 0f) 1 else -1)
-                total = 0f
+private fun Modifier.tabSwipe(enabled: Boolean, onSwipe: (direction: Int) -> Unit): Modifier =
+    this then TabSwipeElement(enabled, onSwipe)
+
+private data class TabSwipeElement(
+    val enabled: Boolean,
+    val onSwipe: (direction: Int) -> Unit,
+) : androidx.compose.ui.node.ModifierNodeElement<TabSwipeNode>() {
+    override fun create() = TabSwipeNode(enabled, onSwipe)
+    override fun update(node: TabSwipeNode) {
+        node.enabled = enabled
+        node.onSwipe = onSwipe
+    }
+    override fun androidx.compose.ui.platform.InspectorInfo.inspectableProperties() {
+        name = "tabSwipe"
+        properties["enabled"] = enabled
+    }
+}
+
+private class TabSwipeNode(
+    var enabled: Boolean,
+    var onSwipe: (direction: Int) -> Unit,
+) : androidx.compose.ui.node.DelegatingNode() {
+
+    init {
+        delegate(
+            androidx.compose.ui.input.pointer.SuspendingPointerInputModifierNode {
+                var total = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { total = 0f },
+                    onDragEnd = {
+                        val threshold = 72.dp.toPx()
+                        if (enabled && abs(total) > threshold) onSwipe(if (total < 0f) 1 else -1)
+                        total = 0f
+                    },
+                    onDragCancel = { total = 0f },
+                    onHorizontalDrag = { _, amount -> total += amount },
+                )
             },
-            onDragCancel = { total = 0f },
-            onHorizontalDrag = { _, amount -> total += amount },
         )
     }
 }
@@ -677,6 +738,7 @@ private data class PlayerFlags(
     val expanded: Boolean = false,
     val fullscreen: Boolean = false,
     val inPip: Boolean = false,
+    val staged: Boolean = false,
 )
 
 internal fun openNotificationTarget(
@@ -709,6 +771,10 @@ internal fun openNotificationTarget(
         is vibe.tube.youtube.model.NotificationTarget.Channel -> {
             controller.collapse()
             nav.navigate(ChannelRoute(target.channelId)) { launchSingleTop = true }
+        }
+        is vibe.tube.youtube.model.NotificationTarget.Post -> {
+            controller.collapse()
+            nav.navigate(vibe.tube.feature.nav.PostRoute(target.postId, target.params)) { launchSingleTop = true }
         }
         is vibe.tube.youtube.model.NotificationTarget.Playlist -> {
             if (target.playlistId.startsWith("RD")) {

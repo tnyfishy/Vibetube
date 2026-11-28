@@ -2,8 +2,10 @@ package vibe.tube.ui.theme
 
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
@@ -20,12 +22,18 @@ val VibeShapes = Shapes(
 )
 
 object VibeShape {
-    val thumbnail: Shape @Composable get() = MaterialTheme.shapes.medium
-    val card: Shape @Composable get() = MaterialTheme.shapes.large
-    val badge: Shape @Composable get() = MaterialTheme.shapes.extraSmall
-    val chip: Shape @Composable get() = MaterialTheme.shapes.small
-    val miniPlayer: Shape @Composable get() = MaterialTheme.shapes.large
+    val thumbnail: Shape @Composable get() = MaterialTheme.shapes.large
+    val card: Shape @Composable get() = MaterialTheme.shapes.largeIncreased
+    val badge: Shape @Composable get() = MaterialTheme.shapes.small
+    val chip: Shape @Composable get() = MaterialTheme.shapes.medium
+    val miniPlayer: Shape = RoundedCornerShape(24.dp)
     val sheet: Shape @Composable get() = MaterialTheme.shapes.extraLarge
     val dialog: Shape @Composable get() = MaterialTheme.shapes.extraLarge
+    /** Every dropdown and pop-up menu shares this one rounding. */
+    val menu: Shape = RoundedCornerShape(22.dp)
     val avatar: Shape = CircleShape
+    /** M3E geometric shapes (internally memoized by Material 3 `toShape()`). */
+    val expressiveBadge: Shape @Composable get() = MaterialShapes.Cookie7Sided.toShape()
+    val expressiveAvatar: Shape @Composable get() = MaterialShapes.Cookie9Sided.toShape()
+    val expressiveSoftBurst: Shape @Composable get() = MaterialShapes.SoftBurst.toShape()
 }

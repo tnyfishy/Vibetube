@@ -32,14 +32,14 @@ private const val DISPLAY_H = 18
 
 private const val DECIMATION = 3
 
-private const val CAPTURE_MS_ASYNC = 900L
-private const val CAPTURE_MS_BLOCKING = 1800L
-private const val IDLE_MS = 1500L
+private const val CAPTURE_MS_ASYNC = 80L
+private const val CAPTURE_MS_BLOCKING = 160L
+private const val IDLE_MS = 200L
 
 
-private const val SMOOTH_TICK_MS = 60L
-private const val SMOOTH_IDLE_TICK_MS = 200L
-private const val SMOOTH_TAU_MS = 600f
+private const val SMOOTH_TICK_MS = 32L
+private const val SMOOTH_IDLE_TICK_MS = 64L
+private const val SMOOTH_TAU_MS = 100f
 
 
 private const val CONVERGENCE_EPS = 0.0015f
@@ -47,7 +47,7 @@ private const val CONVERGENCE_EPS = 0.0015f
 private const val BLUR_RADIUS_PX = 2
 private const val BLUR_PASSES = 3
 
-private const val AMBIENT_GAIN = 0.28f
+private const val AMBIENT_GAIN = 0.56f
 
 
 internal const val FRAME_CHANGE_THRESHOLD = 4
@@ -108,6 +108,9 @@ internal class AmbientPipeline(
     private var supported = true
     private var consecutiveFailures = 0
 
+    /** Set after a seek: the next frame is read even while paused, and blended in like any other. */
+    @Volatile var refreshRequested = false
+
     suspend fun runCapture(
         playerView: PlayerView,
         isPlaying: () -> Boolean,
@@ -116,11 +119,12 @@ internal class AmbientPipeline(
             val surface = playerView.videoSurfaceView
             val playing = isPlaying()
             var cadence = IDLE_MS
-            if (playing && surface != null && surface.width > 0 && surface.height > 0) {
+            if ((playing || !hasTarget || refreshRequested) && playerView.player?.playbackState == androidx.media3.common.Player.STATE_READY && surface != null && surface.width > 0 && surface.height > 0) {
                 val base = if (surface is TextureView) CAPTURE_MS_BLOCKING else CAPTURE_MS_ASYNC
                 when (captureSurface(surface, sample, handler)) {
                     CAPTURE_OK -> {
                         consecutiveFailures = 0
+                        refreshRequested = false
                         cadence = base
 
 
@@ -372,7 +376,7 @@ private suspend fun captureSurface(
                                 cont.resume(
                                     when (result) {
                                         PixelCopy.SUCCESS -> CAPTURE_OK
-                                        PixelCopy.ERROR_SOURCE_INVALID -> CAPTURE_UNSUPPORTED
+                        PixelCopy.ERROR_SOURCE_INVALID -> CAPTURE_RETRY
                                         else -> CAPTURE_RETRY
                                     },
                                 )

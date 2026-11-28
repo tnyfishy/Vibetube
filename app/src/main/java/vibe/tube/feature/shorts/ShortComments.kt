@@ -24,6 +24,8 @@ class ShortComments(
     private val provider: YouTubeProvider,
     private val actions: AccountActions,
     private val events: UiEvents,
+    /** Where a page of comments comes from; a post's comments are browsed instead. */
+    private val fetch: suspend (vibe.tube.youtube.ProviderCall, String) -> vibe.tube.youtube.model.CommentsPage = provider::comments,
 ) {
     private val mutable = MutableStateFlow(CommentsUiState(loading = true))
     val state: StateFlow<CommentsUiState> = mutable.asStateFlow()
@@ -42,10 +44,10 @@ class ShortComments(
         generation++
         job?.cancel()
         if (token == null) {
-            mutable.value = CommentsUiState(disabledMessage = "", totalText = totalText)
+            mutable.update { CommentsUiState(disabledMessage = "", totalText = totalText) }
             return
         }
-        mutable.value = CommentsUiState(loading = true, sorts = sorts, totalText = totalText)
+        mutable.update { CommentsUiState(loading = true, sorts = sorts, totalText = totalText) }
         load(token, reset = true)
     }
 
@@ -59,7 +61,7 @@ class ShortComments(
         job = scope.launch {
             mutable.update { it.copy(loading = reset, loadingMore = !reset, error = false, loadMoreError = false) }
             try {
-                val page = provider.comments(actions.publicCall(), token)
+                val page = fetch(actions.publicCall(), token)
                 if (gen != generation) return@launch
                 mutable.update { old ->
                     val merged = if (reset) page.comments else {
@@ -145,7 +147,7 @@ class ShortComments(
                 replySlots.acquire()
                 try {
                     if (gen != generation) throw CancellationException("Video changed")
-                    provider.comments(actions.publicCall(), token)
+                    fetch(actions.publicCall(), token)
                 } finally { replySlots.release() }
             }
                 .onSuccess { page ->

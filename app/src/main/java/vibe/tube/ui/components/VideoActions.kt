@@ -17,6 +17,16 @@ interface VideoActions {
     fun playMix(mix: PlaylistItem) = openPlaylist(mix.id, mix.title)
     fun hideChannel(video: VideoItem)
     fun download(video: VideoItem)
+    /** Opens a community post on its own page, with its comments. */
+    fun openPost(postId: String, params: String?) {}
+    /** Likes or unlikes [post]; [onResult] gets whether it took (false when signed out or refused). */
+    fun likePost(post: vibe.tube.youtube.model.PostItem, like: Boolean, onResult: (Boolean) -> Unit) = onResult(false)
+    /** Touch-down hint: start resolving and pre-connecting [video] before `onClick` fires. */
+    fun preload(video: VideoItem) {}
+    /** Cancels an in-flight touch-down preload if the gesture turns into a scroll/drag. */
+    fun cancelPreload(videoId: String) {}
+    /** Idle viewport hint: pre-resolve top visible videos when the player is idle. */
+    fun preloadVisible(videos: List<VideoItem>) {}
 }
 
 object NoOpVideoActions : VideoActions {

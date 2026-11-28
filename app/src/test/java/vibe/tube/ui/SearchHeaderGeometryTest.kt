@@ -71,60 +71,82 @@ class SearchHeaderGeometryTest {
         return bounds(part)
     }
 
+    /**
+     * The search field grows out of the search that was tapped: at the start of the opening it is that 48 dp circle
+     * (with no origin given, the circle at the field's end), and once open it fills the row.
+     */
     @Test
-    fun headerCapsuleEndsExactlyWhereTheSearchScreenFieldIs() {
-        rule.mainClock.autoAdvance = false
+    fun searchFieldGrowsFromTheTappedCircleToTheWholeRow() {
+        val reveal = androidx.compose.runtime.mutableFloatStateOf(0f)
         rule.setContent {
             VibetubeTheme(ThemeMode.Light, dynamicColor = false) {
-                androidx.compose.foundation.layout.Column(Modifier.background(MaterialTheme.colorScheme.surface)) {
-                    Box(Modifier.fillMaxWidth().height(120.dp)) {
-                        SearchHeaderRow(
-                            title = "Vibetube",
-                            onSearch = {},
-                            modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.sm),
-                            wordmark = true,
-                        ) {
-                            Box(Modifier.size(48.dp).background(Color.Red))
-                        }
-                    }
-                    Box(Modifier.fillMaxWidth().height(120.dp)) {
-                        SearchCapsule(
-                            query = "",
-                            onQueryChange = {},
-                            onSearch = {},
-                            onBack = {},
-                            focus = FocusRequester(),
-                            modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.xs),
-                        )
-                    }
+                Box(Modifier.fillMaxWidth().height(120.dp).background(MaterialTheme.colorScheme.surface)) {
+                    SearchCapsule(
+                        query = "",
+                        onQueryChange = {},
+                        onSearch = {},
+                        onBack = {},
+                        focus = FocusRequester(),
+                        reveal = { reveal.floatValue },
+                        modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.xs),
+                    )
                 }
             }
         }
-        rule.mainClock.advanceTimeByFrame()
-        rule.onAllNodesWithContentDescription("Search").onFirst().performClick()
-        val frames = mutableListOf<Bitmap>()
-        repeat(12) {
-            rule.mainClock.advanceTimeBy(40)
-            frames += rule.onRoot().captureToImage().asAndroidBitmap().copy(Bitmap.Config.ARGB_8888, false)
-        }
-        rule.mainClock.advanceTimeBy(300)
-        val last = rule.onRoot().captureToImage().asAndroidBitmap().copy(Bitmap.Config.ARGB_8888, false)
-        val bandH = last.height / 2
-        val strip = 150
-        val sheet = Bitmap.createBitmap(last.width, strip * (frames.size + 1), Bitmap.Config.ARGB_8888)
-        val canvas = android.graphics.Canvas(sheet)
-        (frames + last).forEachIndexed { i, f ->
-            canvas.drawBitmap(Bitmap.createBitmap(f, 0, 0, f.width, strip), 0f, strip.toFloat() * i, null)
-        }
-        shot("search_header_frames", sheet)
-        shot("search_final", last)
-        val header = band(last, 0, bandH)
-        val search = band(last, bandH, last.height)
-        assertEquals("left edge", search[0], header[0])
-        assertEquals("right edge", search[2], header[2])
-        assertEquals("top edge", search[1], header[1])
-        assertEquals("bottom edge", search[3], header[3])
+        rule.waitForIdle()
+        val closed = bounds(rule.onRoot().captureToImage().asAndroidBitmap().copy(Bitmap.Config.ARGB_8888, false))
+        reveal.floatValue = 1f
+        rule.waitForIdle()
+        val open = bounds(rule.onRoot().captureToImage().asAndroidBitmap().copy(Bitmap.Config.ARGB_8888, false))
+        val height = closed[3] - closed[1]
+        assertTrue("starts as a circle: ${closed.toList()}", kotlin.math.abs((closed[2] - closed[0]) - height) <= 2)
+        assertEquals("the circle sits at the field's end", open[2], closed[2])
+        assertEquals("same height", open[3] - open[1], height)
+        assertTrue("opens across the row: ${open.toList()}", open[2] - open[0] > 6 * height)
         // The row's left edge in px moves with UI_SCALE (≈48 px at 1.05, ≈45 px at 0.945).
-        assertTrue("capsule starts at the row's left edge: ${header[0]}", header[0] in 42..50)
+        assertTrue("field starts at the row's left edge: ${open[0]}", open[0] in 42..50)
+    }
+
+    @Test
+    fun externalQueryUpdateFromSuggestionDoesNotEchoOnQueryChange() {
+        val query = androidx.compose.runtime.mutableStateOf("")
+        var submitted: String? = null
+        val echoed = mutableListOf<String>()
+        rule.setContent {
+            VibetubeTheme(ThemeMode.Light, dynamicColor = false) {
+                Box(Modifier.fillMaxWidth().height(120.dp).background(MaterialTheme.colorScheme.surface)) {
+                    SearchCapsule(
+                        query = query.value,
+                        onQueryChange = { echoed += it; query.value = it; submitted = null },
+                        onSearch = {},
+                        onBack = {},
+                        focus = FocusRequester(),
+                        reveal = { 1f },
+                        modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.xs),
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.runOnIdle {
+            query.value = "lofi hip hop"
+            submitted = "lofi hip hop"
+        }
+        rule.waitForIdle()
+        assertTrue("programmatic suggestion tap must not echo onQueryChange: $echoed", echoed.isEmpty())
+        assertEquals("submitted search must remain active", "lofi hip hop", submitted)
+
+        rule.runOnIdle {
+            query.value = ""
+            submitted = null
+        }
+        rule.waitForIdle()
+        rule.runOnIdle {
+            query.value = "nhạc chill"
+            submitted = "nhạc chill"
+        }
+        rule.waitForIdle()
+        assertTrue("second suggestion tap must not echo onQueryChange: $echoed", echoed.isEmpty())
+        assertEquals("nhạc chill", submitted)
     }
 }

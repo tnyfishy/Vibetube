@@ -77,6 +77,7 @@ class ResumeTest {
             context, PlayerEngine(context), StreamResolver(client), env.manager, settings, history, store, env.provider,
             AccountActions(env.provider, env.manager) { ContentLocale("en", "US") }, events,
             WatchHistorySync(env.provider, env.manager, settings), offline, vibe.tube.youtube.potoken.NoPoTokens,
+            vibe.tube.data.repo.YouTubeResume(env.provider, env.manager, settings),
         )
     }
 
@@ -233,5 +234,41 @@ class ResumeTest {
         store.put(guest, record("v2", 60_000))
         tracked.clearPlayback(guest)
         assertNull(store.get(guest))
+    }
+
+    @Test
+    fun youtubeResumePublishesFirstPageImmediatelyBeforeSecondPageCompletes() = runBlocking {
+        val page2Gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val page1Item = video("p1").copy(durationSeconds = 200, resumeSeconds = 60, watchedPercent = 30)
+        val page2Item = video("p2").copy(durationSeconds = 200, resumeSeconds = 80, watchedPercent = 40)
+        val resumeProvider = object : vibe.tube.support.FakeProvider() {
+            override suspend fun history(call: vibe.tube.youtube.ProviderCall, continuation: String?): vibe.tube.youtube.model.Page<vibe.tube.youtube.model.FeedItem> =
+                if (continuation == null) {
+                    vibe.tube.youtube.model.Page(listOf(page1Item), "PAGE2")
+                } else {
+                    page2Gate.await()
+                    vibe.tube.youtube.model.Page(listOf(page2Item), null)
+                }
+        }
+        val resumeEnv = TestSessionEnv(provider = resumeProvider)
+        resumeEnv.manager.loginWithCookies(vibe.tube.support.cookiesFor("alice"))
+        val resume = vibe.tube.data.repo.YouTubeResume(resumeProvider, resumeEnv.manager, settings)
+
+        kotlinx.coroutines.withTimeout(2_000) {
+            while (!resume.loaded.value) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(10)
+            }
+        }
+        assertEquals(listOf("p1"), resume.unfinished.value.map { it.id })
+
+        page2Gate.complete(Unit)
+        kotlinx.coroutines.withTimeout(2_000) {
+            while (resume.unfinished.value.map { it.id } != listOf("p1", "p2")) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(10)
+            }
+        }
+        assertEquals(listOf("p1", "p2"), resume.unfinished.value.map { it.id })
     }
 }

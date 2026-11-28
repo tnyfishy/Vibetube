@@ -1,4 +1,6 @@
 import java.util.Properties
+import java.io.File
+import java.io.ByteArrayOutputStream
 
 plugins {
     alias(libs.plugins.android.application)
@@ -15,18 +17,25 @@ val keystoreProperties = Properties().apply {
 
 android {
     namespace = "vibe.tube"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
-        applicationId = "vibe.tube"
+        applicationId = "com.vibetube"
         manifestPlaceholders["appLabel"] = "@string/app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         androidResources {
             localeFilters += listOf("en", "vi")
+        }
+        ndk {
+            abiFilters += "arm64-v8a"
         }
     }
 
@@ -66,9 +75,10 @@ android {
             isDebuggable = false
             val fastLocalTest = providers.gradleProperty("vibetubeLocalTest").orNull == "true" &&
                 providers.gradleProperty("vibetubeFastRelease").orNull == "true"
-            isMinifyEnabled = !fastLocalTest
-            isShrinkResources = !fastLocalTest
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            optimization {
+                enable = !fastLocalTest
+            }
+            proguardFiles("proguard-rules.pro")
             signingConfig = if (providers.gradleProperty("vibetubeLocalTest").orNull == "true") signingConfigs.getByName("debug") else if (hasReleaseKey) signingConfigs.getByName("release") else null
         }
     }
@@ -120,6 +130,10 @@ kotlin {
     }
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_compiler_config.conf"))
+}
+
 tasks.withType<Test>().configureEach {
     System.getenv("ROBOLECTRIC_DEPENDENCY_REPO_URL")?.let { systemProperty("robolectric.dependency.repo.url", it) }
     maxHeapSize = "2g"
@@ -161,9 +175,13 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.exoplayer.dash)
     implementation(libs.androidx.media3.datasource.okhttp)
+    implementation(libs.androidx.media3.datasource.cronet)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.ui)
     implementation(libs.okhttp)
+    implementation(libs.okhttp.dnsoverhttps)
+    implementation(libs.play.services.cronet)
+    implementation(libs.quickjs.kt.android)
     implementation(libs.brotli)
     implementation(libs.coil.compose)
     implementation(libs.androidx.profileinstaller)
@@ -182,4 +200,71 @@ dependencies {
     testImplementation(libs.androidx.test.ext.junit)
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
+}
+
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("io.github.dokar3:quickjs-kt-android"))
+            .using(module("io.github.dokar3:quickjs-kt-jvm:${libs.versions.quickjs.get()}"))
+    }
+}
+
+// Local opt-in: install every successfully packaged APK on the connected Android device.
+// Keep machine/device preferences in ignored local.properties, outside CI and release configuration.
+abstract class AutoInstallApk : DefaultTask() {
+    @get:org.gradle.api.tasks.InputFile
+    abstract val apk: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.InputFile
+    abstract val adb: org.gradle.api.file.RegularFileProperty
+
+    @get:org.gradle.api.tasks.Input
+    abstract val serial: org.gradle.api.provider.Property<String>
+
+    @get:javax.inject.Inject
+    abstract val processes: org.gradle.process.ExecOperations
+
+    @org.gradle.api.tasks.TaskAction
+    fun install() {
+        val listing = ByteArrayOutputStream()
+        processes.exec {
+            commandLine(adb.get().asFile.absolutePath, "devices")
+            standardOutput = listing
+        }
+        val devices = listing.toString(Charsets.UTF_8).lineSequence()
+            .map { it.trim().split(Regex("\\s+")) }
+            .filter { it.size == 2 && it[1] == "device" }.map { it[0] }.toList()
+        val target = serial.get().ifBlank { devices.singleOrNull().orEmpty() }
+        if (target.isEmpty() || target !in devices) {
+            logger.warn("Auto-install skipped: connect/authorize one Android device, or set vibetube.deviceSerial in local.properties.")
+            return
+        }
+        logger.lifecycle("Installing ${apk.get().asFile.name} on $target")
+        processes.exec {
+            commandLine(adb.get().asFile.absolutePath, "-s", target, "install", "--no-streaming", "-r", apk.get().asFile.absolutePath)
+        }
+    }
+}
+
+val localBuildPreferences = Properties().apply {
+    val localFile = rootProject.file("local.properties")
+    if (localFile.exists()) localFile.inputStream().use { load(it) }
+}
+if (providers.gradleProperty("vibetubeAutoInstall").orElse(localBuildPreferences.getProperty("vibetube.autoInstall", "false")).get() == "true") {
+    val adbPath = localBuildPreferences.getProperty("vibetube.adb") ?: File(
+        localBuildPreferences.getProperty("sdk.dir"),
+        "platform-tools/" + if (System.getProperty("os.name").startsWith("Windows")) "adb.exe" else "adb"
+    ).absolutePath
+    listOf("debug", "release").forEach { variant ->
+        val suffix = variant.replaceFirstChar { it.uppercaseChar() }
+        val install = tasks.register<AutoInstallApk>("autoInstall$suffix") {
+            group = "install"
+            description = "Build and install the $variant APK on the locally configured device."
+            dependsOn("package$suffix")
+            apk.set(layout.buildDirectory.file("outputs/apk/$variant/app-$variant.apk"))
+            adb.set(rootProject.file(adbPath))
+            serial.set(localBuildPreferences.getProperty("vibetube.deviceSerial", ""))
+        }
+        tasks.matching { it.name == "assemble$suffix" }.configureEach { dependsOn(install) }
+    }
 }

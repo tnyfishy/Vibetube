@@ -20,6 +20,20 @@ import vibe.tube.youtube.model.WatchInfo
 
 data class ProviderCall(val locale: ContentLocale, val auth: RequestAuth?)
 
+/** What a reported view's watch-time reports need: the account's own report URL for it and the view's nonce. */
+data class WatchTracking(val watchtimeUrl: String, val cpn: String, val lengthSeconds: Long?, val short: Boolean = false)
+
+/** One watch-time report: where playback is, the stretch heard since the last report, and wall time since the view began. */
+data class WatchtimeReport(
+    val positionSec: Double,
+    val segmentStartSec: Double,
+    val segmentEndSec: Double,
+    val elapsedSec: Double,
+    val playing: Boolean,
+    val final: Boolean = false,
+    val lengthSec: Double? = null,
+)
+
 sealed interface VerifyResult {
     data class Verified(
         val profile: AccountProfile,
@@ -38,6 +52,7 @@ interface YouTubeProvider {
     suspend fun verify(session: AccountSession, locale: ContentLocale): VerifyResult
 
     suspend fun homeChip(call: ProviderCall, chip: vibe.tube.youtube.model.HomeChip, continuation: String?): Page<FeedItem> = home(call, continuation ?: chip.continuation)
+    suspend fun guestHome(call: ProviderCall, continuation: String?): Page<FeedItem> = Page(emptyList(), null)
     suspend fun home(call: ProviderCall, continuation: String?): Page<FeedItem>
 
     suspend fun trending(call: ProviderCall, continuation: String?): Page<FeedItem>
@@ -54,8 +69,14 @@ interface YouTubeProvider {
      */
     suspend fun explore(call: ProviderCall, destinations: List<String>, continuation: String?): Page<FeedItem> = Page(emptyList(), null)
 
-    /** Records a view of [videoId] in the signed-in account's YouTube watch history, among its Shorts when [short]. */
-    suspend fun markWatched(call: ProviderCall, videoId: String, short: Boolean = false) {}
+    /**
+     * Records a view of [videoId] in the signed-in account's YouTube watch history, among its Shorts when [short], and
+     * returns what the view's watch-time reports need, so the account's resume point follows this playback.
+     */
+    suspend fun markWatched(call: ProviderCall, videoId: String, short: Boolean = false): WatchTracking? = null
+
+    /** Tells the account how far a reported view has got: YouTube keeps its resume point from these reports. */
+    suspend fun reportWatchtime(call: ProviderCall, tracking: WatchTracking, report: WatchtimeReport) {}
 
     suspend fun playlist(call: ProviderCall, playlistId: String, continuation: String?): PlaylistDetail
     suspend fun search(call: ProviderCall, query: String, kind: SearchKind, sort: SearchSort, continuation: String?): Page<FeedItem>
@@ -72,6 +93,13 @@ interface YouTubeProvider {
     suspend fun watch(call: ProviderCall, videoId: String, playlistId: String?, playlistIndex: Int?): WatchInfo
     suspend fun related(call: ProviderCall, continuation: String): Page<FeedItem>
     suspend fun comments(call: ProviderCall, continuation: String): CommentsPage
+
+    /** A community post on its own page; [params] are its `FEpost_detail` params, or null to find them from [postId]. */
+    suspend fun post(call: ProviderCall, postId: String, params: String?): vibe.tube.youtube.model.PostDetail =
+        throw UnsupportedOperationException("Posts unavailable")
+
+    /** A page of a post's comments: they are browsed, where a video's are asked for with `next`. */
+    suspend fun postComments(call: ProviderCall, continuation: String): CommentsPage = comments(call, continuation)
 
     suspend fun like(call: ProviderCall, videoId: String, liked: Boolean)
 
@@ -94,4 +122,12 @@ interface YouTubeProvider {
         throw AppError.Rejected("comment", "unsupported")
     }
     suspend fun postReply(call: ProviderCall, params: String, text: String)
+
+    suspend fun liveChat(
+        call: ProviderCall,
+        continuation: String,
+        isReplay: Boolean = false,
+        playerOffsetMs: Long? = null,
+    ): vibe.tube.youtube.model.LiveChatPage =
+        vibe.tube.youtube.model.LiveChatPage()
 }

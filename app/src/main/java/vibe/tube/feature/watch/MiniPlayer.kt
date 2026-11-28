@@ -33,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
@@ -57,7 +58,7 @@ fun MiniPlayer(controller: PlayerController, modifier: Modifier = Modifier, enab
     var drag by remember { mutableFloatStateOf(0f) }
     var closing by remember { mutableStateOf(false) }
     var lastVideo by remember { mutableStateOf<vibe.tube.youtube.model.VideoItem?>(null) }
-    state.current?.let { lastVideo = it }
+    if (show) state.current?.let { lastVideo = it }
     LaunchedEffect(show) { if (show) closing = false }
     AnimatedVisibility(
         visible = show,
@@ -69,24 +70,29 @@ fun MiniPlayer(controller: PlayerController, modifier: Modifier = Modifier, enab
         },
         modifier = modifier,
     ) {
-        val video = state.current ?: lastVideo ?: return@AnimatedVisibility
+        val video = (if (show) state.current else lastVideo) ?: return@AnimatedVisibility
+        val dragOffset by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = drag.coerceIn(-44f, 110f),
+            animationSpec = VibeMotion.fastSpatial(),
+            label = "miniDrag",
+        )
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = Spacing.sm, vertical = Spacing.xs)
+                .graphicsLayer { translationY = dragOffset }
                 .draggable(
                     orientation = Orientation.Vertical,
                     state = rememberDraggableState { drag += it },
                     onDragStopped = {
-                        
                         if (drag < -48f || kotlin.math.abs(drag) <= 48f) controller.expand() else if (drag > 96f) controller.dismiss()
                         drag = 0f
                     },
                 ),
             shape = VibeShape.miniPlayer,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 3.dp,
-            shadowElevation = 3.dp,
+            tonalElevation = 4.dp,
+            shadowElevation = 4.dp,
         ) {
             Column {
                 Row(
@@ -102,7 +108,7 @@ fun MiniPlayer(controller: PlayerController, modifier: Modifier = Modifier, enab
                             .padding(start = Spacing.sm)
                             .width(Sizing.miniPlayerThumbnailWidth)
                             .aspectRatio(Sizing.THUMBNAIL_ASPECT)
-                            .clip(RoundedCornerShape(8.dp)),
+                            .clip(RoundedCornerShape(14.dp)),
                     ) {
                         RemoteImage(video.thumbnails.bestFor(240), null, Modifier.matchParentSize())
                     }

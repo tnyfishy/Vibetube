@@ -12,6 +12,7 @@ import androidx.media3.datasource.TransferListener
 import java.util.concurrent.atomic.AtomicInteger
 
 object YoutubeRequests {
+    const val CONTENT_TYPE = "application/octet-stream"
     private val POST_BODY = byteArrayOf(0x78, 0)
 
     fun isVideoPlayback(uri: Uri): Boolean =
@@ -36,7 +37,12 @@ object YoutubeRequests {
  * served, 150s is refused with 403, even with hours left on `expire`). Chunks are therefore sized to about
  * [CHUNK_SECONDS] of media, so steady playback keeps touching the stream well inside that window.
  */
-class YoutubeDataSource(private val upstream: DataSource, private val renew: ((refusedUrl: String, idle: Boolean) -> String?)? = null) : DataSource {
+class YoutubeDataSource(
+    private val upstream: DataSource,
+    private val prerollDeadlineMs: Long = 0L,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val renew: ((refusedUrl: String, idle: Boolean) -> String?)? = null,
+) : DataSource {
     private val requestNumber = AtomicInteger(0)
     private var renewals = 0
     private var passthrough = true
@@ -71,17 +77,25 @@ class YoutubeDataSource(private val upstream: DataSource, private val renew: ((r
         val spec = template!!
         chunkEnd = if (endExclusive > 0) minOf(next + chunkSize, endExclusive) else next + chunkSize
         val url = YoutubeRequests.rangedUrl(baseUri.toString(), next, chunkEnd - 1, requestNumber.getAndIncrement())
+        val headers = if (spec.httpRequestHeaders.keys.any { it.equals("Content-Type", ignoreCase = true) }) {
+            spec.httpRequestHeaders
+        } else {
+            spec.httpRequestHeaders + ("Content-Type" to YoutubeRequests.CONTENT_TYPE)
+        }
         val rewritten = spec.buildUpon()
             .setUri(Uri.parse(url))
             .setPosition(0)
             .setLength(C.LENGTH_UNSET.toLong())
             .setHttpMethod(DataSpec.HTTP_METHOD_POST)
             .setHttpBody(YoutubeRequests.body())
+            .setHttpRequestHeaders(headers)
             .build()
         try {
             upstream.open(rewritten)
         } catch (e: androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
             val refused = e.responseCode == 403 || e.responseCode == 410
+            val inPrerollWindow = e.responseCode == 403 && prerollDeadlineMs > 0L && clockMs() < prerollDeadlineMs
+            if (inPrerollWindow) throw e
             val idle = StreamActivity.idleMs(baseUri.toString()) > IDLE_REFUSAL_MS
             android.util.Log.w("YoutubeData", "http=${e.responseCode} c=${baseUri?.getQueryParameter("c")} itag=${baseUri?.getQueryParameter("itag")} at=$next pot=${baseUri?.getQueryParameter("pot") != null} idle=$idle")
             val fresh = if (refused && renewals < MAX_RENEWALS) renew?.invoke(baseUri.toString(), idle) else null
@@ -128,8 +142,14 @@ class YoutubeDataSource(private val upstream: DataSource, private val renew: ((r
         upstream.close()
     }
 
-    class Factory(private val upstream: DataSource.Factory, private val renew: ((String, Boolean) -> String?)? = null) : DataSource.Factory {
-        override fun createDataSource(): DataSource = YoutubeDataSource(upstream.createDataSource(), renew)
+    class Factory(
+        private val upstream: DataSource.Factory,
+        private val prerollDeadlineMs: Long = 0L,
+        private val clockMs: () -> Long = System::currentTimeMillis,
+        private val renew: ((String, Boolean) -> String?)? = null,
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource =
+            YoutubeDataSource(upstream.createDataSource(), prerollDeadlineMs, clockMs, renew)
     }
 
     private companion object {

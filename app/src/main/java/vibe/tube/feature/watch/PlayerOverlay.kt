@@ -23,6 +23,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.input.pointer.pointerInput
@@ -50,7 +51,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.ButtonDefaults
@@ -83,7 +86,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.Player
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
@@ -126,14 +132,31 @@ fun PlayerOverlay(
     miniAway: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val state = controller.state.collectAsStateWithLifecycle()
+    Box(modifier) {
+        PlayerSession(player, controller, watch, onLogin, onEnterPip, contentBottom, miniAway, state)
+    }
+}
+
+@Composable
+private fun PlayerSession(
+    player: Player,
+    controller: PlayerController,
+    watch: WatchViewModel,
+    onLogin: () -> Unit,
+    onEnterPip: (() -> Unit)?,
+    contentBottom: () -> Int,
+    miniAway: Boolean,
+    stateHolder: androidx.compose.runtime.State<PlayerUiState>,
+) {
+    val modifier = Modifier
     val config = LocalConfiguration.current
-    val layoutFlags by remember { controller.state.map { it.fullscreen to it.inPip }.distinctUntilChanged() }
-        .collectAsStateWithLifecycle(initialValue = false to false)
+    val layoutFlags by remember { androidx.compose.runtime.derivedStateOf { stateHolder.value.fullscreen to stateHolder.value.inPip } }
     if (!usesClassicPlayer(layoutFlags.first, layoutFlags.second, config.screenWidthDp, config.screenHeightDp)) {
-        MorphPlayer(player, controller, watch, onLogin, onEnterPip, contentBottom, miniAway, modifier)
+        MorphPlayer(player, controller, watch, onLogin, onEnterPip, contentBottom, miniAway, modifier, stateHolder)
         return
     }
-    val state by controller.state.collectAsStateWithLifecycle()
+    val state by stateHolder
     val expanded = state.visible && state.expanded
     BackHandler(enabled = expanded && !state.screenLocked) {
         if (state.fullscreen) controller.setFullscreen(false) else controller.collapse()
@@ -147,6 +170,8 @@ fun PlayerOverlay(
         PlayerPage(player, controller, watch, state, onLogin, onEnterPip)
     }
 }
+
+private enum class FullscreenSidePanel { Options, Chapters, LiveChat }
 
 @Composable
 private fun PlayerPage(
@@ -162,10 +187,23 @@ private fun PlayerPage(
     val auth by watch.authState.collectAsStateWithLifecycle()
     val captionCues by controller.captionCues.collectAsStateWithLifecycle()
     var options by remember { mutableStateOf(false) }
+    var speedFirst by remember { mutableStateOf(false) }
     var chaptersOpen by remember { mutableStateOf(false) }
-    var lastPanelWasOptions by remember { mutableStateOf(false) }
-    LaunchedEffect(options, chaptersOpen) { if (options || chaptersOpen) lastPanelWasOptions = options }
-    val panelIsOptions = if (options || chaptersOpen) options else lastPanelWasOptions
+    var fullscreenLiveChatOpen by remember(state.current?.id) { mutableStateOf(false) }
+    var lastPanel by remember { mutableStateOf(FullscreenSidePanel.Options) }
+    LaunchedEffect(options, chaptersOpen, fullscreenLiveChatOpen) {
+        when {
+            options -> lastPanel = FullscreenSidePanel.Options
+            chaptersOpen -> lastPanel = FullscreenSidePanel.Chapters
+            fullscreenLiveChatOpen -> lastPanel = FullscreenSidePanel.LiveChat
+        }
+    }
+    val activePanel = when {
+        options -> FullscreenSidePanel.Options
+        chaptersOpen -> FullscreenSidePanel.Chapters
+        fullscreenLiveChatOpen -> FullscreenSidePanel.LiveChat
+        else -> lastPanel
+    }
     val knownDuration = state.durationMs.takeIf { it > 0 } ?: 0L
     val chapters = remember(ui.info, knownDuration) {
         ui.info?.let { vibe.tube.player.Chapters.of(it.chapters, it.description, knownDuration) } ?: emptyList()
@@ -219,16 +257,28 @@ private fun PlayerPage(
             val fullscreen = state.fullscreen || landscapePhone
             val insets = if (fullscreen || state.inPip) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
 
+            val fullscreenChatActive = fullscreen && !state.inPip && fullscreenLiveChatOpen && ui.liveChat.available
+            LaunchedEffect(fullscreenChatActive) {
+                if (fullscreen) watch.setLiveChatOpen(fullscreenChatActive)
+            }
+            androidx.compose.runtime.DisposableEffect(fullscreen) {
+                onDispose {
+                    if (fullscreen) watch.setLiveChatOpen(false)
+                }
+            }
+
             val surface: @Composable (Modifier) -> Unit = { m ->
                 androidx.compose.runtime.CompositionLocalProvider(LocalFullscreenVideoOffset provides { if (fullscreen) { if (fsPull.value <= 80f) fsPull.value else 80f + 140f * (fsPull.value - 80f) / (fsPull.value - 80f + 140f) } else 0f }) {
                 VideoSurface(
                     player = player,
                     state = state.copy(fullscreen = fullscreen),
+                    channelHandle = ui.info?.takeIf { it.videoId == state.current?.id }?.channel?.handle,
                     showControls = true,
                     onCollapse = controller::collapse,
                     onToggleFullscreen = { controller.setFullscreen(!state.fullscreen) },
-                    onOptions = { options = true },
+                    onOptions = { speedFirst = false; chaptersOpen = false; fullscreenLiveChatOpen = false; options = true },
                     onSelectQuality = controller::selectQuality,
+                    onSpeedOptions = { speedFirst = true; chaptersOpen = false; fullscreenLiveChatOpen = false; options = true },
                     onPip = onEnterPip,
                     onTogglePlay = controller::togglePlay,
                     onNext = controller::next,
@@ -240,11 +290,19 @@ private fun PlayerPage(
                     modifier = m,
                     dragModifier = if (state.fullscreen) exitFullscreenDrag else if (fullscreen) Modifier else dragModifier,
                     chapters = activeChapters,
-                    onChapters = { chaptersOpen = true },
+                    onChapters = { options = false; fullscreenLiveChatOpen = false; chaptersOpen = true },
                     captionCues = captionCues,
                     captionsAvailable = state.captions.isNotEmpty(),
                     captionsOn = state.selectedCaption != null,
                     onToggleCaptions = controller::toggleCaptions,
+                    liveChatAvailable = ui.liveChat.available,
+                    liveChatOpen = fullscreenLiveChatOpen && ui.liveChat.available,
+                    onToggleLiveChat = {
+                        val opening = !fullscreenLiveChatOpen
+                        options = false
+                        chaptersOpen = false
+                        fullscreenLiveChatOpen = opening
+                    },
                     onUnlock = { controller.setScreenLocked(!controller.state.value.screenLocked) },
                 )
                 }
@@ -252,16 +310,30 @@ private fun PlayerPage(
 
             when {
                 state.inPip -> surface(Modifier.fillMaxSize())
-                fullscreen -> FullscreenSideStage(options || (chaptersOpen && activeChapters.isNotEmpty()),
-                    { options = false; chaptersOpen = false }, {
-                        if (panelIsOptions) PlayerOptionsSheet(state, controller, embedded = true) { options = false }
-                        else ChapterSideContent(activeChapters, state.positionMs, controller::seekTo) { chaptersOpen = false }
-                    }, surface)
+                fullscreen -> FullscreenSideStage(
+                    open = options || (chaptersOpen && activeChapters.isNotEmpty()) || (fullscreenLiveChatOpen && ui.liveChat.available),
+                    onDismiss = { options = false; chaptersOpen = false; fullscreenLiveChatOpen = false },
+                    panel = {
+                        when (activePanel) {
+                            FullscreenSidePanel.Options -> androidx.compose.runtime.key(speedFirst) {
+                                PlayerOptionsSheet(state, controller, embedded = true, speedFirst = speedFirst) { options = false }
+                            }
+                            FullscreenSidePanel.Chapters -> ChapterSideContent(activeChapters, state.positionMs, controller::seekTo) { chaptersOpen = false }
+                            FullscreenSidePanel.LiveChat -> LiveChatSideContent(
+                                liveChat = ui.liveChat,
+                                onClose = { fullscreenLiveChatOpen = false },
+                                onSelectFilter = watch::selectLiveChatFilter,
+                                onRetry = watch::retryLiveChat,
+                            )
+                        }
+                    },
+                    video = surface,
+                )
                 wide -> Row(Modifier.fillMaxSize().then(insets)) {
                     Column(Modifier.weight(0.62f).fillMaxHeight()) {
                         surface(Modifier.fillMaxWidth().aspectRatio(state.videoAspect.coerceIn(1.2f, 2.4f)))
                         SheetUnderVideo(Modifier.weight(1f)) {
-                            Details(ui, state, controller, watch, auth, onLogin, includeTabs = false, modifier = Modifier.fillMaxSize())
+                            Details(ui, state, player, controller, watch, auth, onLogin, includeTabs = false, modifier = Modifier.fillMaxSize())
                         }
                     }
                     SidePanel(ui, state, controller, watch, auth, onLogin, Modifier.weight(0.38f).fillMaxHeight())
@@ -269,62 +341,68 @@ private fun PlayerPage(
                 else -> Column(Modifier.fillMaxSize().then(insets)) {
                     surface(Modifier.fillMaxWidth().aspectRatio(Sizing.THUMBNAIL_ASPECT))
                     SheetUnderVideo(Modifier.weight(1f)) {
-                        Details(ui, state, controller, watch, auth, onLogin, includeTabs = true, modifier = Modifier.fillMaxSize())
+                        Details(ui, state, player, controller, watch, auth, onLogin, includeTabs = true, modifier = Modifier.fillMaxSize())
                     }
                 }
             }
         }
     }
-    if (options && !(state.fullscreen || (config.screenHeightDp < 480 && config.screenWidthDp > config.screenHeightDp))) PlayerOptionsSheet(state, controller) { options = false }
+    if (options && !(state.fullscreen || (config.screenHeightDp < 480 && config.screenWidthDp > config.screenHeightDp))) PlayerOptionsSheet(state, controller, speedFirst = speedFirst) { options = false }
     if (chaptersOpen && activeChapters.isNotEmpty() && !(state.fullscreen || (config.screenHeightDp < 480 && config.screenWidthDp > config.screenHeightDp))) {
         ChaptersSheet(activeChapters, state.positionMs, controller::seekTo,
             maxPanelHeight = if (state.fullscreen) null else (LocalConfiguration.current.screenHeightDp.dp - LocalConfiguration.current.screenWidthDp.dp / state.videoAspect.coerceIn(1.2f, 2.4f)).coerceAtLeast(100.dp)) { chaptersOpen = false }
     }
 }
 
+/**
+ * Like and dislike as an M3 Expressive connected button group: two toggle buttons that share one pill, each morphing
+ * its shape and filling with colour when checked.
+ */
 @Composable
 private fun LikeDislikePill(
     status: LikeStatus?,
     likeText: String,
     dislikeText: String?,
-    enabled: Boolean,
     onLike: () -> Unit,
     onDislike: () -> Unit,
 ) {
-    val container = MaterialTheme.colorScheme.secondaryContainer
-    val content = MaterialTheme.colorScheme.onSecondaryContainer
     val liked = status == LikeStatus.Like
     val disliked = status == LikeStatus.Dislike
-    Row(
-        Modifier.height(32.dp).clip(CircleShape).background(container),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            Modifier.fillMaxHeight().clickable(enabled = enabled, onClick = onLike).padding(start = 12.dp, end = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+    // A press only morphs the shape: no ripple darkens the buttons.
+    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalRippleConfiguration provides null) {
+    Row(horizontalArrangement = Arrangement.spacedBy(androidx.compose.material3.ButtonGroupDefaults.ConnectedSpaceBetween)) {
+        androidx.compose.material3.FilledTonalToggleButton(
+            checked = liked,
+            onCheckedChange = { onLike() },
+            modifier = Modifier.height(32.dp),
+            shapes = androidx.compose.material3.ButtonGroupDefaults.connectedLeadingButtonShapes(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 12.dp, end = 10.dp),
         ) {
-            val likeTint by androidx.compose.animation.animateColorAsState(if (liked) MaterialTheme.colorScheme.primary else content, MaterialTheme.motionScheme.fastEffectsSpec(), label = "likeTint")
-            vibe.tube.ui.components.SelectableSymbol(VIcon.ThumbUp, VIcon.ThumbUpFilled, liked, null, Modifier.size(18.dp), tint = likeTint)
-            Text(likeText, style = MaterialTheme.typography.labelLarge, color = content, maxLines = 1)
+            vibe.tube.ui.components.SelectableSymbol(VIcon.ThumbUp, VIcon.ThumbUpFilled, liked, null, Modifier.size(18.dp), tint = androidx.compose.material3.LocalContentColor.current)
+            Spacer(Modifier.width(6.dp))
+            Text(likeText, style = MaterialTheme.typography.labelLarge, maxLines = 1)
         }
-        Box(Modifier.width(1.dp).height(18.dp).background(content.copy(alpha = 0.25f)))
-        Row(
-            Modifier.fillMaxHeight().clickable(enabled = enabled, onClick = onDislike).padding(start = 10.dp, end = if (dislikeText != null) 12.dp else 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        androidx.compose.material3.FilledTonalToggleButton(
+            checked = disliked,
+            onCheckedChange = { onDislike() },
+            modifier = Modifier.height(32.dp),
+            shapes = androidx.compose.material3.ButtonGroupDefaults.connectedTrailingButtonShapes(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 10.dp, end = if (dislikeText != null) 12.dp else 10.dp),
         ) {
-            val dislikeTint by androidx.compose.animation.animateColorAsState(if (disliked) MaterialTheme.colorScheme.primary else content, MaterialTheme.motionScheme.fastEffectsSpec(), label = "dislikeTint")
             vibe.tube.ui.components.SelectableSymbol(
                 VIcon.ThumbDown,
                 VIcon.ThumbDownFilled,
                 disliked,
                 stringResource(R.string.action_dislike),
                 Modifier.size(18.dp),
-                tint = dislikeTint,
+                tint = androidx.compose.material3.LocalContentColor.current,
             )
-            if (dislikeText != null) Text(dislikeText, style = MaterialTheme.typography.labelLarge, color = content, maxLines = 1)
+            if (dislikeText != null) {
+                Spacer(Modifier.width(6.dp))
+                Text(dislikeText, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
         }
+    }
     }
 }
 
@@ -334,10 +412,21 @@ private fun ActionRow(
     state: PlayerUiState,
     watch: WatchViewModel,
     onLogin: () -> Unit,
+    onOpenSummary: () -> Unit,
+    onOpenCaptions: () -> Unit,
 ) {
     val actions = LocalVideoActions.current
     Row(
-        Modifier.horizontalScroll(rememberScrollState()),
+        // The details list pads its sides by the gutter; the row grows back over it so the chips scroll to the screen
+        // edge, and starts and ends a gutter in so it still lines up with the title above it.
+        Modifier
+            .layout { measurable, constraints ->
+                val bleed = Spacing.gutter.roundToPx()
+                val placeable = measurable.measure(constraints.copy(minWidth = 0, maxWidth = constraints.maxWidth + bleed * 2))
+                layout(constraints.maxWidth, placeable.height) { placeable.place(-bleed, 0) }
+            }
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = Spacing.gutter),
         horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -348,41 +437,92 @@ private fun ActionRow(
         LikeDislikePill(
             status = ui.likeStatus,
             
-            likeText = ui.votes?.likes?.let { compactCount((it + likeDelta).coerceAtLeast(0).toString()) }
-                ?: ui.info?.likeCountText?.takeIf { it.isNotBlank() }
+            likeText = ui.votes?.likes?.let { localizedCount((it + likeDelta).coerceAtLeast(0).toString()) }
+                ?: localizedCount(ui.info?.likeCountText)?.takeIf { it.isNotBlank() }
                 ?: stringResource(R.string.action_like),
-            dislikeText = ui.votes?.dislikes?.let { compactCount((it + dislikeDelta).coerceAtLeast(0).toString()) },
-            enabled = !ui.likeBusy,
+            dislikeText = ui.votes?.dislikes?.let { localizedCount((it + dislikeDelta).coerceAtLeast(0).toString()) },
             onLike = { watch.toggleLike(onLogin) },
             onDislike = { watch.toggleDislike(onLogin) },
         )
+        val chipColors = androidx.compose.material3.AssistChipDefaults.assistChipColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            labelColor = MaterialTheme.colorScheme.onSurface,
+            leadingIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        val filterChipColors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            labelColor = MaterialTheme.colorScheme.onSurface,
+            iconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+            selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            selectedLeadingIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+        if (!state.isLive) {
+            val listening = LocalListenOnly.current
+            androidx.compose.material3.FilterChip(
+                selected = listening,
+                onClick = { watch.setListenOnly(!listening) },
+                label = { Text(stringResource(R.string.action_listen_only), maxLines = 1) },
+                leadingIcon = { VIconImage(VIcon.Headphones, null, Modifier.size(18.dp)) },
+                shape = CircleShape,
+                colors = filterChipColors,
+                border = null,
+            )
+        }
+        androidx.compose.material3.FilterChip(
+            selected = state.selectedCaption != null,
+            onClick = onOpenCaptions,
+            label = { Text(stringResource(R.string.player_captions), maxLines = 1) },
+            leadingIcon = { VIconImage(VIcon.ClosedCaption, null, Modifier.size(18.dp)) },
+            shape = CircleShape,
+            colors = filterChipColors,
+            border = null,
+        )
+        if (vibe.tube.ui.components.LocalAiEnabled.current) {
+            VideoSummaryChip(state.current?.id, state.isLive, onOpen = onOpenSummary)
+        }
         AssistChip(
             onClick = watch::requestSave,
-            label = { Text(stringResource(R.string.action_save_short)) },
-            leadingIcon = { VIconImage(VIcon.PlaylistAdd, null) },
+            label = { Text(stringResource(R.string.action_save_short), maxLines = 1) },
+            leadingIcon = { VIconImage(VIcon.PlaylistAdd, null, Modifier.size(18.dp)) },
+            shape = CircleShape,
+            colors = chipColors,
+            border = null,
         )
         AssistChip(
             onClick = { state.current?.let(actions::watchLater) },
-            label = { Text(stringResource(R.string.action_watch_later)) },
-            leadingIcon = { VIconImage(VIcon.Schedule, null) },
+            label = { Text(stringResource(R.string.action_watch_later), maxLines = 1) },
+            leadingIcon = { VIconImage(VIcon.Schedule, null, Modifier.size(18.dp)) },
+            shape = CircleShape,
+            colors = chipColors,
+            border = null,
         )
         AssistChip(
             onClick = { state.current?.let(actions::download) },
-            label = { Text(stringResource(R.string.action_download)) },
-            leadingIcon = { VIconImage(VIcon.Download, null) },
+            label = { Text(stringResource(R.string.action_download), maxLines = 1) },
+            leadingIcon = { VIconImage(VIcon.Download, null, Modifier.size(18.dp)) },
+            shape = CircleShape,
+            colors = chipColors,
+            border = null,
         )
         AssistChip(
             onClick = { state.current?.let(actions::share) },
-            label = { Text(stringResource(R.string.action_share)) },
-            leadingIcon = { VIconImage(VIcon.OpenInNew, null) },
+            label = { Text(stringResource(R.string.action_share), maxLines = 1) },
+            leadingIcon = { VIconImage(VIcon.OpenInNew, null, Modifier.size(18.dp)) },
+            shape = CircleShape,
+            colors = chipColors,
+            border = null,
         )
     }
 }
+
+private val WatchListCacheWindow = LazyLayoutCacheWindow(aheadFraction = 1.5f, behindFraction = 0.75f)
 
 @Composable
 internal fun Details(
     ui: WatchUiState,
     state: PlayerUiState,
+    player: Player,
     controller: PlayerController,
     watch: WatchViewModel,
     auth: AuthState,
@@ -391,9 +531,19 @@ internal fun Details(
     modifier: Modifier,
 ) {
     val comments = remember { CommentsTransition() }
-    val commentsScope = rememberCoroutineScope()
+    val summary = remember { CommentsTransition() }
+    val captions = remember { CommentsTransition() }
+    val panelScope = rememberCoroutineScope()
+    val captionCues by controller.captionCues.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     val hiddenChannels = vibe.tube.ui.components.LocalHiddenChannels.current
+    val thumbUrl = remember(state.current?.id) { state.current?.thumbnails?.firstOrNull()?.url }
+    val rawArtworkColor = vibe.tube.ui.components.rememberArtworkColor(thumbUrl)
+    val ambientTint by androidx.compose.animation.animateColorAsState(
+        targetValue = rawArtworkColor?.copy(alpha = 0.14f) ?: Color.Transparent,
+        animationSpec = VibeMotion.slowEffects(),
+        label = "watchAmbient",
+    )
     LaunchedEffect(listState, ui.related.size) {
         snapshotFlow {
             val info = listState.layoutInfo
@@ -408,30 +558,87 @@ internal fun Details(
         val id = state.current?.id
         if (id != null && id != shownVideo) {
             shownVideo = id
+            if (summary.open) panelScope.launch { summary.hide() }
             if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) listState.animateScrollToItem(0)
         }
     }
     val highlightComment = rememberCommentsRequest(controller, state, comments)
+    var liveChatOpen by remember(state.current?.id) { mutableStateOf(false) }
     val mix = remember { MixPanelTransition() }
     val queueView = QueueView.of(state)
     var mixFooterPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val mixFooterHeight = with(androidx.compose.ui.platform.LocalDensity.current) { mixFooterPx.toDp() }
+
+    fun openCommentsPanel() {
+        liveChatOpen = false
+        if (ui.descriptionOpen) watch.toggleDescription()
+        if (summary.open) panelScope.launch { summary.hide() }
+        if (captions.open) panelScope.launch { captions.hide() }
+        panelScope.launch { comments.show() }
+    }
+    fun openSummaryPanel() {
+        liveChatOpen = false
+        if (ui.descriptionOpen) watch.toggleDescription()
+        if (comments.open) panelScope.launch { comments.hide() }
+        if (captions.open) panelScope.launch { captions.hide() }
+        panelScope.launch { summary.show() }
+    }
+    fun openCaptionsPanel() {
+        liveChatOpen = false
+        if (ui.descriptionOpen) watch.toggleDescription()
+        if (comments.open) panelScope.launch { comments.hide() }
+        if (summary.open) panelScope.launch { summary.hide() }
+        panelScope.launch { captions.show() }
+    }
+    fun openLiveChatPanel() {
+        if (ui.descriptionOpen) watch.toggleDescription()
+        if (comments.open) panelScope.launch { comments.hide() }
+        if (summary.open) panelScope.launch { summary.hide() }
+        if (captions.open) panelScope.launch { captions.hide() }
+        liveChatOpen = true
+    }
+
     Box(
-        modifier.fillMaxWidth().onGloballyPositioned {
-            comments.containerPositioned(it)
-            mix.container = it
-        },
+        modifier
+            .fillMaxWidth()
+            .drawWithCache {
+                val glow = if (ambientTint.alpha > 0.005f) {
+                    Brush.verticalGradient(
+                        colors = listOf(ambientTint, Color.Transparent),
+                        startY = 0f,
+                        endY = (size.height * 0.42f).coerceAtLeast(1f),
+                    )
+                } else null
+                onDrawBehind {
+                    if (glow != null) drawRect(glow)
+                }
+            }
+            .onGloballyPositioned {
+                comments.containerPositioned(it)
+                summary.containerPositioned(it)
+                captions.containerPositioned(it)
+                mix.container = it
+            },
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = 1f - comments.progress.value },
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                val cover = maxOf(comments.progress.value, summary.progress.value, captions.progress.value)
+                alpha = (1f - cover).coerceIn(0f, 1f)
+            },
             state = listState,
+            cacheWindow = WatchListCacheWindow,
             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = Spacing.gutter, end = Spacing.gutter, top = Spacing.sm, bottom = if (queueView != null) mixFooterHeight + Spacing.sm else Spacing.sm),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
-            detailsHeader(ui, state, watch, onLogin)
+            detailsHeader(ui, state, watch, onLogin, onOpenSummary = ::openSummaryPanel, onOpenCaptions = ::openCaptionsPanel)
             if (includeTabs) {
+                if (ui.liveChat.available) {
+                    item(key = "live-chat-card") {
+                        LiveChatPreviewCard(ui.liveChat, onOpen = ::openLiveChatPanel)
+                    }
+                }
                 item(key = "comments-card") {
-                    CommentsPreviewCard(ui.comments) { commentsScope.launch { comments.show() } }
+                    CommentsPreviewCard(ui.comments, onOpen = ::openCommentsPanel)
                 }
                 upNext(ui, state, controller, watch, hiddenChannels)
             }
@@ -445,7 +652,21 @@ internal fun Details(
         }
         VideoInformationPanel(ui, state) { watch.toggleDescription() }
         CommentsPanel(comments, ui, auth, watch, onLogin, highlightComment)
-        if (includeTabs) MixQueuePanel(mix, queueView, state.expanded, remember(controller) { controller.queueControls() })
+        if (vibe.tube.ui.components.LocalAiEnabled.current) {
+            VideoSummaryPanel(summary, state.current?.id, state.isLive)
+        }
+        CaptionsPanel(captions, state, captionCues, player, controller)
+        if (includeTabs) {
+            LiveChatPanel(
+                visible = liveChatOpen && ui.liveChat.available,
+                liveChat = ui.liveChat,
+                onClose = { liveChatOpen = false },
+                onSelectFilter = watch::selectLiveChatFilter,
+                onRetry = watch::retryLiveChat,
+                onPollingActive = watch::setLiveChatOpen,
+            )
+            MixQueuePanel(mix, queueView, state.expanded, remember(controller) { controller.queueControls() })
+        }
     }
 }
 
@@ -469,7 +690,7 @@ internal fun SheetUnderVideo(modifier: Modifier, stripAlpha: () -> Float = { 1f 
     }
 }
 
-private val SHEET_RADIUS = 18.dp
+internal val SHEET_RADIUS = 18.dp
 
 @Composable
 private fun SidePanel(
@@ -492,6 +713,7 @@ private fun SidePanel(
         }.distinctUntilChanged().filter { it }.collect { watch.loadMoreRelated() }
     }
     val highlightComment = rememberCommentsRequest(controller, state, comments)
+    var liveChatOpen by remember(state.current?.id) { mutableStateOf(false) }
     val mix = remember { MixPanelTransition() }
     val queueView = QueueView.of(state)
     var mixFooterPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -508,6 +730,11 @@ private fun SidePanel(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(start = Spacing.gutter, end = Spacing.gutter, top = Spacing.gutter, bottom = if (queueView != null) mixFooterHeight + Spacing.gutter else Spacing.gutter),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
+            if (ui.liveChat.available) {
+                item(key = "live-chat-card") {
+                    LiveChatPreviewCard(ui.liveChat) { liveChatOpen = true }
+                }
+            }
             item(key = "comments-card") {
                 CommentsPreviewCard(ui.comments) { commentsScope.launch { comments.show() } }
             }
@@ -522,33 +749,87 @@ private fun SidePanel(
         }
         VideoInformationPanel(ui, state) { watch.toggleDescription() }
         CommentsPanel(comments, ui, auth, watch, onLogin, highlightComment)
+        LiveChatPanel(
+            visible = liveChatOpen && ui.liveChat.available,
+            liveChat = ui.liveChat,
+            onClose = { liveChatOpen = false },
+            onSelectFilter = watch::selectLiveChatFilter,
+            onRetry = watch::retryLiveChat,
+            onPollingActive = watch::setLiveChatOpen,
+        )
         MixQueuePanel(mix, queueView, state.expanded, remember(controller) { controller.queueControls() })
     }
 }
 
 @Composable
 private fun CommentsPreviewCard(comments: CommentsUiState, modifier: Modifier = Modifier, onOpen: () -> Unit) {
-    val first = comments.featured
+    val pool = remember(comments.comments, comments.featured) {
+        comments.comments.filter { it.text.isNotBlank() }.ifEmpty { listOfNotNull(comments.featured?.takeIf { it.text.isNotBlank() }) }
+    }
+    var activeId by remember(pool.firstOrNull()?.id) {
+        mutableStateOf(comments.featured?.takeIf { it.text.isNotBlank() }?.id ?: pool.firstOrNull()?.id)
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(pool, lifecycle) {
+        if (pool.size <= 1) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val bag = ArrayList<vibe.tube.youtube.model.Comment>()
+            while (true) {
+                kotlinx.coroutines.delay(5_000L)
+                if (bag.isEmpty()) {
+                    bag.addAll(pool.filter { it.id != activeId }.shuffled())
+                    if (bag.isEmpty()) bag.addAll(pool.shuffled())
+                }
+                activeId = bag.removeAt(bag.lastIndex).id
+            }
+        }
+    }
+    val active = pool.firstOrNull { it.id == activeId } ?: pool.firstOrNull()
     val disabled = comments.disabledMessage != null
     Surface(
         onClick = onOpen,
         enabled = !disabled,
-        shape = MaterialTheme.shapes.large,
+        shape = MaterialTheme.shapes.largeIncreased,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.md), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+        Column(
+            Modifier
+                .padding(horizontal = Spacing.lg, vertical = Spacing.md)
+                .animateContentSize(VibeMotion.fastSpatial()),
+            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                 Text(stringResource(R.string.comments_title), style = MaterialTheme.typography.titleSmall)
-                compactCount(comments.totalText)?.let {
+                localizedCount(comments.totalText)?.let {
                     Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             when {
                 disabled -> Text(stringResource(R.string.comments_disabled_title), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                first != null -> Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                    Avatar(first.authorAvatar, Sizing.avatarSmall + 8.dp, channelId = first.authorChannelId)
-                    Text(first.text, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                active != null -> {
+                    val slideSpec = VibeMotion.fastSpatial<androidx.compose.ui.unit.IntOffset>()
+                    val fadeInSpec = VibeMotion.effects<Float>()
+                    val fadeOutSpec = VibeMotion.fastEffects<Float>()
+                    androidx.compose.animation.AnimatedContent(
+                        targetState = active,
+                        contentKey = { it.id },
+                        transitionSpec = {
+                            (slideInVertically(slideSpec) { it / 3 } + fadeIn(fadeInSpec))
+                                .togetherWith(slideOutVertically(slideSpec) { -it / 3 } + fadeOut(fadeOutSpec))
+                                .using(androidx.compose.animation.SizeTransform(clip = false))
+                        },
+                        label = "commentPreviewRotate",
+                    ) { shown ->
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 38.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                        ) {
+                            Avatar(shown.authorAvatar, Sizing.avatarSmall + 8.dp, channelId = shown.authorChannelId)
+                            CommentBody(androidx.compose.ui.text.AnnotatedString(shown.text), shown.emojis, Modifier.weight(1f), maxLines = 2)
+                        }
+                    }
                 }
                 comments.error -> Text(stringResource(R.string.comments_error_title), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 comments.loading -> Box(Modifier.fillMaxWidth().padding(vertical = Spacing.xs), contentAlignment = Alignment.CenterStart) {
@@ -560,11 +841,18 @@ private fun CommentsPreviewCard(comments: CommentsUiState, modifier: Modifier = 
     }
 }
 
-private fun LazyListScope.detailsHeader(ui: WatchUiState, state: PlayerUiState, watch: WatchViewModel, onLogin: () -> Unit) {
+private fun LazyListScope.detailsHeader(
+    ui: WatchUiState,
+    state: PlayerUiState,
+    watch: WatchViewModel,
+    onLogin: () -> Unit,
+    onOpenSummary: () -> Unit,
+    onOpenCaptions: () -> Unit,
+) {
     val info = ui.info
     item(key = "title") {
         Column(Modifier.clickable { watch.toggleDescription() }, verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-            Text(info?.title?.ifBlank { null } ?: state.current?.title.orEmpty(), style = MaterialTheme.typography.titleLarge)
+            Text(info?.title?.ifBlank { null } ?: state.current?.title.orEmpty(), style = MaterialTheme.typography.titleLargeEmphasized)
             val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0] ?: java.util.Locale.getDefault()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(listOfNotNull(vibe.tube.ui.metadata.detailedViews(info?.viewCountText, locale),
@@ -574,7 +862,7 @@ private fun LazyListScope.detailsHeader(ui: WatchUiState, state: PlayerUiState, 
             }
         }
     }
-    item(key = "actions") { ActionRow(ui, state, watch, onLogin) }
+    item(key = "actions") { ActionRow(ui, state, watch, onLogin, onOpenSummary = onOpenSummary, onOpenCaptions = onOpenCaptions) }
     item(key = "channel") {
         val channel = info?.channel
         val actions = LocalVideoActions.current
@@ -642,29 +930,48 @@ private fun LazyListScope.detailsHeader(ui: WatchUiState, state: PlayerUiState, 
 }
 
 private fun LazyListScope.upNext(ui: WatchUiState, state: PlayerUiState, controller: PlayerController, watch: WatchViewModel, hiddenChannels: Set<String>) {
-    item(key = "autoplay-toggle") {
+    item(key = "autoplay-toggle", contentType = "autoplay_toggle") {
         val on by controller.autoplay.collectAsStateWithLifecycle()
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shape = MaterialTheme.shapes.large,
-            modifier = Modifier.fillMaxWidth().clickable { controller.setAutoplay(!on) },
-        ) {
-            Row(
-                Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-            ) {
-                VIconImage(VIcon.SkipNext, null, Modifier.size(22.dp), tint = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.player_autoplay), style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        stringResource(if (on) R.string.player_autoplay_on else R.string.player_autoplay_off),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+        val cs = MaterialTheme.colorScheme
+        androidx.compose.material3.SegmentedListItem(
+            checked = on,
+            onCheckedChange = controller::setAutoplay,
+            shapes = vibe.tube.ui.components.vibeSegmentedShapes(0, 1),
+            colors = vibe.tube.ui.components.vibeSwitchRowColors(),
+            modifier = Modifier.heightIn(min = 68.dp),
+            leadingContent = {
+                Surface(
+                    shape = CircleShape,
+                    color = if (on) cs.primaryContainer else cs.surfaceContainerHighest,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        VIconImage(
+                            VIcon.SkipNext,
+                            null,
+                            Modifier.size(20.dp),
+                            tint = if (on) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                        )
+                    }
                 }
-                androidx.compose.material3.Switch(checked = on, onCheckedChange = { controller.setAutoplay(it) })
-            }
+            },
+            supportingContent = {
+                Text(
+                    stringResource(if (on) R.string.player_autoplay_on else R.string.player_autoplay_off),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailingContent = {
+                androidx.compose.material3.Switch(checked = on, onCheckedChange = null)
+            },
+        ) {
+            Text(
+                stringResource(R.string.player_autoplay),
+                style = MaterialTheme.typography.titleSmallEmphasized,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
     
@@ -672,7 +979,7 @@ private fun LazyListScope.upNext(ui: WatchUiState, state: PlayerUiState, control
         item(key = "related-title") { Text(stringResource(R.string.player_up_next), style = MaterialTheme.typography.titleSmall) }
     }
     val related = upNextRelated(ui.related, state.queue, state.current?.id, state.playlistId, hiddenChannels)
-    items(related.size, key = { "r:${related[it].id}" }) { index ->
+    items(related.size, key = { "r:${related[it].id}" }, contentType = { related[it]::class.simpleName }) { index ->
         when (val item = related[index]) {
             is VideoItem -> VideoRow(item, emptyList(), animateLaunch = false)
             is PlaylistItem -> vibe.tube.ui.components.PlaylistRow(item, animateLaunch = false)
@@ -696,7 +1003,7 @@ internal fun LazyListScope.commentsList(
         CommentsHeader(c, auth, onSort = watch::changeSort, onPost = { text, done -> watch.postComment(text, done) }, onLogin = onLogin, showTitle = showTitle, showComposer = showComposer)
     }
     item(key = "comments-state") { CommentsEmptyStates(c, watch::retryComments) }
-    items(c.comments.size, key = { "c:${c.comments[it].id}" }) { index ->
+    items(c.comments.size, key = { "c:${c.comments[it].id}" }, contentType = { "comment" }) { index ->
         val comment = c.comments[index]
         
         val highlighted = comment.id == highlightId

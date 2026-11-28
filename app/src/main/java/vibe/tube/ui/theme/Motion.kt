@@ -16,12 +16,26 @@ fun isReducedMotion(context: Context): Boolean = runCatching {
 
 object VibeMotion {
     @Composable
+    fun <T> fastSpatial(): FiniteAnimationSpec<T> =
+        if (LocalReducedMotion.current) snap() else MaterialTheme.motionScheme.fastSpatialSpec()
+
+    @Composable
     fun <T> spatial(): FiniteAnimationSpec<T> =
         if (LocalReducedMotion.current) snap() else MaterialTheme.motionScheme.defaultSpatialSpec()
 
+    @Composable
+    fun <T> slowSpatial(): FiniteAnimationSpec<T> =
+        if (LocalReducedMotion.current) snap() else MaterialTheme.motionScheme.slowSpatialSpec()
+
+    @Composable
+    fun <T> fastEffects(): FiniteAnimationSpec<T> =
+        if (LocalReducedMotion.current) snap() else MaterialTheme.motionScheme.fastEffectsSpec()
 
     @Composable
     fun <T> effects(): FiniteAnimationSpec<T> =
         if (LocalReducedMotion.current) snap() else MaterialTheme.motionScheme.defaultEffectsSpec()
 
+    @Composable
+    fun <T> slowEffects(): FiniteAnimationSpec<T> =
+        if (LocalReducedMotion.current) snap() else MaterialTheme.motionScheme.slowEffectsSpec()
 }

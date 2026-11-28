@@ -25,7 +25,9 @@ import kotlin.math.roundToInt
 internal fun FullscreenSideStage(open: Boolean, onDismiss: () -> Unit, panel: @Composable () -> Unit,
     video: @Composable (Modifier) -> Unit) {
     val progress = remember { Animatable(0f) }
-    LaunchedEffect(open) { progress.animateTo(if (open) 1f else 0f, tween(if (open) 260 else 220)) }
+    val openSpec = vibe.tube.ui.theme.VibeMotion.spatial<Float>()
+    val closeSpec = vibe.tube.ui.theme.VibeMotion.fastSpatial<Float>()
+    LaunchedEffect(open) { progress.animateTo(if (open) 1f else 0f, if (open) openSpec else closeSpec) }
     val currentOpen by rememberUpdatedState(open)
     val shown by remember { derivedStateOf { currentOpen || progress.value > 0f } }
     BackHandler(shown, onDismiss)

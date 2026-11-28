@@ -57,10 +57,17 @@ fun CollaboratorAvatars(channels: List<ChannelRef>, size: Dp, ring: Color, modif
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CollaboratorsSheet(channels: List<ChannelRef>, onOpenChannel: (String) -> Unit, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Text(stringResource(R.string.channel_collaborators), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(Spacing.lg))
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberVibeBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Text(stringResource(R.string.channel_collaborators), style = MaterialTheme.typography.titleLargeEmphasized, modifier = Modifier.padding(Spacing.lg))
         LazyColumn(Modifier.fillMaxWidth().navigationBarsPadding()) {
-            items(channels.size) { i ->
+            items(
+                count = channels.size,
+                key = { i -> channels[i].id ?: "collab_$i" },
+                contentType = { "collaborator" },
+            ) { i ->
                 val channel = channels[i]
                 Row(
                     Modifier.fillMaxWidth()

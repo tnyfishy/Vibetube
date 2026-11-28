@@ -56,6 +56,33 @@ data class CommentsUiState(
     val replies: Map<String, RepliesState> = emptyMap(),
 )
 
+data class LiveChatUiState(
+    val available: Boolean = false,
+    val messages: List<vibe.tube.youtube.model.LiveChatMessage> = emptyList(),
+    val filters: List<vibe.tube.youtube.model.LiveChatFilter> = emptyList(),
+    val loading: Boolean = false,
+    val error: Boolean = false,
+    val continuation: String? = null,
+    val initialToken: String? = null,
+    val seekContinuation: String? = null,
+    val isReplay: Boolean = false,
+)
+
+internal fun mergeLiveChatMessages(
+    existing: List<vibe.tube.youtube.model.LiveChatMessage>,
+    incoming: List<vibe.tube.youtube.model.LiveChatMessage>,
+    deletedIds: Set<String>,
+    maxCount: Int = MAX_LIVE_CHAT_MESSAGES,
+): List<vibe.tube.youtube.model.LiveChatMessage> {
+    val kept = if (deletedIds.isEmpty()) existing else existing.filter { it.id !in deletedIds }
+    val seen = kept.mapTo(HashSet()) { it.id }
+    val appended = incoming.filter { it.id !in deletedIds && seen.add(it.id) }
+    val combined = kept + appended
+    return if (combined.size > maxCount) combined.takeLast(maxCount) else combined
+}
+
+private const val MAX_LIVE_CHAT_MESSAGES = 250
+
 data class WatchUiState(
     val videoId: String? = null,
     val loading: Boolean = false,
@@ -75,6 +102,7 @@ data class WatchUiState(
     val relatedContinuation: String? = null,
     val relatedLoading: Boolean = false,
     val comments: CommentsUiState = CommentsUiState(),
+    val liveChat: LiveChatUiState = LiveChatUiState(),
     val descriptionOpen: Boolean = false,
 )
 
@@ -87,6 +115,7 @@ class WatchViewModel @Inject constructor(
     private val session: SessionManager,
     private val events: UiEvents,
     private val voteCounts: vibe.tube.data.repo.VoteCounts,
+    private val settings: vibe.tube.data.settings.SettingsRepository,
 ) : ViewModel() {
 
     private val mutable = MutableStateFlow(WatchUiState())
@@ -94,6 +123,8 @@ class WatchViewModel @Inject constructor(
     val authState: StateFlow<AuthState> = session.authState
     private var loadJob: Job? = null
     private var commentsJob: Job? = null
+    private var liveChatJob: Job? = null
+    private var liveChatOpen = false
     private var generation = 0
 
     init {
@@ -104,7 +135,7 @@ class WatchViewModel @Inject constructor(
                     val (id, playlistId) = idAndPlaylist
                     if (id == null) {
                         generation++
-                        mutable.value = WatchUiState()
+                        mutable.update { WatchUiState() }
                     } else if (id != mutable.value.videoId) {
                         if (vibe.tube.youtube.model.isVideoId(id)) {
                             load(id, playlistId, index.takeIf { it >= 0 })
@@ -113,7 +144,7 @@ class WatchViewModel @Inject constructor(
                             loadJob?.cancel()
                             commentsJob?.cancel()
                             generation++
-                            mutable.value = WatchUiState(videoId = id, loading = true)
+                            mutable.update { WatchUiState(videoId = id, loading = true) }
                         }
                     }
                 }
@@ -129,8 +160,10 @@ class WatchViewModel @Inject constructor(
     fun load(videoId: String, playlistId: String? = null, index: Int? = null) {
         loadJob?.cancel()
         commentsJob?.cancel()
+        liveChatJob?.cancel()
+        liveChatOpen = false
         val gen = ++generation
-        mutable.value = WatchUiState(videoId = videoId, loading = true)
+        mutable.update { WatchUiState(videoId = videoId, loading = true) }
         loadJob = viewModelScope.launch {
             try {
                 val info = fetchWatch(videoId, playlistId, index)
@@ -144,7 +177,7 @@ class WatchViewModel @Inject constructor(
                         likeBaseline = info.likeStatus,
                         subscribed = info.channel?.subscribed,
                         notifyLevel = info.channel?.notify?.current,
-                        related = info.related.withoutShorts(),
+                        related = info.related.withoutShorts().filter { it.id != videoId }.distinctBy { it.id },
                         relatedContinuation = info.relatedContinuation,
                     )
                 }
@@ -162,8 +195,25 @@ class WatchViewModel @Inject constructor(
                 }
                 player.enrichCurrent(info)
                 player.offerAutoplay(info.autoplayVideoId?.let { autoplayItem(info) }, info.videoId)
+                val relatedVideos = mutable.value.related.filterIsInstance<VideoItem>()
+                if (relatedVideos.isNotEmpty()) player.preloadVisible(relatedVideos, limit = 2)
                 info.commentsToken?.let { loadComments(it, gen, reset = true) }
                     ?: mutable.update { it.copy(comments = CommentsUiState(disabledMessage = "")) }
+                info.liveChatToken?.let { token ->
+                    mutable.update {
+                        it.copy(
+                            liveChat = LiveChatUiState(
+                                available = true,
+                                filters = info.liveChatFilters,
+                                loading = true,
+                                continuation = token,
+                                initialToken = token,
+                                isReplay = info.liveChatIsReplay,
+                            ),
+                        )
+                    }
+                    pollLiveChat(token, gen, continuous = liveChatOpen, isReplay = info.liveChatIsReplay)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -191,9 +241,8 @@ class WatchViewModel @Inject constructor(
     }
 
     private fun autoplayItem(info: WatchInfo): VideoItem? {
-        val id = info.autoplayVideoId ?: return null
-        val longVideos = info.related.filterIsInstance<VideoItem>().filterNot { it.isShort }
-        return longVideos.firstOrNull { it.id == id } ?: longVideos.firstOrNull()
+        val recent = player.recentlyPlayed().takeLast(30)
+        return vibe.tube.data.repo.UpNextRecommendations.autoplay(info, recent.mapTo(HashSet()) { it.id }, recent.map { it.channelId })
     }
 
     suspend fun locateComment(commentId: String) {
@@ -291,6 +340,7 @@ class WatchViewModel @Inject constructor(
         }
     }
 
+
     private fun loadComments(token: String, gen: Int, reset: Boolean) {
         commentsJob?.cancel()
         commentsJob = viewModelScope.launch {
@@ -341,6 +391,245 @@ class WatchViewModel @Inject constructor(
     fun retryComments() {
         val token = mutable.value.info?.commentsToken ?: return
         loadComments(token, generation, reset = true)
+    }
+
+    fun setLiveChatOpen(open: Boolean) {
+        if (liveChatOpen == open) return
+        liveChatOpen = open
+        if (!open) {
+            liveChatJob?.cancel()
+            return
+        }
+        val lc = mutable.value.liveChat
+        val token = if (lc.isReplay) (lc.seekContinuation ?: lc.initialToken ?: lc.continuation) else (lc.continuation ?: lc.initialToken)
+        if (token == null) return
+        pollLiveChat(token, generation, continuous = true, isReplay = lc.isReplay)
+    }
+
+    fun selectLiveChatFilter(filter: vibe.tube.youtube.model.LiveChatFilter) {
+        val replay = mutable.value.liveChat.isReplay
+        mutable.update { cur ->
+            cur.copy(
+                liveChat = cur.liveChat.copy(
+                    messages = emptyList(),
+                    filters = cur.liveChat.filters.map { it.copy(selected = it.token == filter.token) },
+                    loading = true,
+                    error = false,
+                    continuation = filter.token,
+                    initialToken = filter.token,
+                    seekContinuation = null,
+                ),
+            )
+        }
+        pollLiveChat(filter.token, generation, continuous = liveChatOpen, isReplay = replay)
+    }
+
+    fun retryLiveChat() {
+        val lc = mutable.value.liveChat
+        val token = if (lc.isReplay) (lc.seekContinuation ?: lc.initialToken ?: lc.continuation) else (lc.continuation ?: lc.initialToken)
+        if (token == null) return
+        mutable.update { it.copy(liveChat = it.liveChat.copy(loading = true, error = false)) }
+        pollLiveChat(token, generation, continuous = liveChatOpen, isReplay = lc.isReplay)
+    }
+
+    private fun pollLiveChat(startToken: String, gen: Int, continuous: Boolean, isReplay: Boolean = false) {
+        liveChatJob?.cancel()
+        liveChatJob = viewModelScope.launch {
+            if (isReplay) {
+                runLiveChatReplay(startToken, gen, continuous)
+                return@launch
+            }
+            var token: String? = startToken
+            while (token != null && gen == generation) {
+                val page = try {
+                    provider.liveChat(actions.publicCall(), token, isReplay = false)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("LiveChat", "poll failed: ${e.javaClass.simpleName}: ${e.message}")
+                    if (gen == generation) {
+                        mutable.update { cur ->
+                            cur.copy(liveChat = cur.liveChat.copy(loading = false, error = cur.liveChat.messages.isEmpty()))
+                        }
+                    }
+                    break
+                }
+                if (gen != generation) break
+                if (page.isReplay) {
+                    applyReplayPage(page, player.state.value.positionMs.coerceAtLeast(0L), reset = mutable.value.liveChat.messages.isEmpty())
+                    if (continuous && liveChatOpen) {
+                        runLiveChatReplayLoop(
+                            gen = gen,
+                            initialPending = page.messages.filter { (it.videoOffsetMs ?: 0L) > player.state.value.positionMs + 2_000L },
+                            initialNextToken = page.continuation,
+                            initialSeekToken = page.seekContinuation ?: startToken,
+                        )
+                    }
+                    return@launch
+                }
+                mutable.update { cur ->
+                    val merged = mergeLiveChatMessages(cur.liveChat.messages, page.messages, page.deletedIds)
+                    val updatedFilters = if (page.filters.isNotEmpty()) page.filters else cur.liveChat.filters
+                    cur.copy(
+                        liveChat = cur.liveChat.copy(
+                            available = true,
+                            messages = merged,
+                            filters = updatedFilters,
+                            loading = false,
+                            error = false,
+                            continuation = page.continuation ?: cur.liveChat.continuation,
+                        ),
+                    )
+                }
+                token = page.continuation
+                if (!continuous || !liveChatOpen || token == null) break
+                kotlinx.coroutines.delay(page.pollDelayMs.coerceIn(2_000L, 12_000L))
+            }
+        }
+    }
+
+    private suspend fun runLiveChatReplay(startToken: String, gen: Int, continuous: Boolean) {
+        val pos = player.state.value.positionMs.coerceAtLeast(0L)
+        val page = try {
+            provider.liveChat(actions.publicCall(), startToken, isReplay = true, playerOffsetMs = pos)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("LiveChat", "replay load failed: ${e.javaClass.simpleName}: ${e.message}")
+            if (gen == generation) {
+                mutable.update { cur ->
+                    cur.copy(liveChat = cur.liveChat.copy(loading = false, error = cur.liveChat.messages.isEmpty(), isReplay = true))
+                }
+            }
+            return
+        }
+        if (gen != generation) return
+        val remaining = applyReplayPage(page, pos, reset = true)
+        if (!continuous || !liveChatOpen) return
+        runLiveChatReplayLoop(
+            gen = gen,
+            initialPending = remaining,
+            initialNextToken = page.continuation,
+            initialSeekToken = page.seekContinuation ?: mutable.value.liveChat.seekContinuation ?: mutable.value.liveChat.initialToken,
+        )
+    }
+
+    private fun applyReplayPage(
+        page: vibe.tube.youtube.model.LiveChatPage,
+        positionMs: Long,
+        reset: Boolean,
+    ): List<vibe.tube.youtube.model.LiveChatMessage> {
+        val due = mutableListOf<vibe.tube.youtube.model.LiveChatMessage>()
+        val upcoming = mutableListOf<vibe.tube.youtube.model.LiveChatMessage>()
+        for (msg in page.messages) {
+            val offset = msg.videoOffsetMs
+            if (offset == null || offset <= positionMs + 2_000L) due += msg else upcoming += msg
+        }
+        // At 0:00 (or quiet intros), seed the earliest messages so the preview card and panel are never blank.
+        if (due.isEmpty() && upcoming.isNotEmpty() && (reset || mutable.value.liveChat.messages.isEmpty())) {
+            val seedCount = minOf(8, upcoming.size)
+            due.addAll(upcoming.subList(0, seedCount))
+            upcoming.subList(0, seedCount).clear()
+        }
+        mutable.update { cur ->
+            val base = if (reset) emptyList() else cur.liveChat.messages
+            val merged = mergeLiveChatMessages(base, due, page.deletedIds)
+            val updatedFilters = if (page.filters.isNotEmpty()) page.filters else cur.liveChat.filters
+            cur.copy(
+                liveChat = cur.liveChat.copy(
+                    available = true,
+                    messages = merged,
+                    filters = updatedFilters,
+                    loading = false,
+                    error = false,
+                    continuation = page.continuation ?: cur.liveChat.continuation,
+                    seekContinuation = page.seekContinuation ?: cur.liveChat.seekContinuation,
+                    isReplay = true,
+                ),
+            )
+        }
+        return upcoming
+    }
+
+    private suspend fun runLiveChatReplayLoop(
+        gen: Int,
+        initialPending: List<vibe.tube.youtube.model.LiveChatMessage>,
+        initialNextToken: String?,
+        initialSeekToken: String?,
+    ) {
+        val pending = ArrayDeque(initialPending)
+        var nextToken = initialNextToken
+        var seekToken = initialSeekToken
+        var lastPos = player.state.value.positionMs.coerceAtLeast(0L)
+        while (gen == generation && liveChatOpen) {
+            kotlinx.coroutines.delay(450L)
+            if (gen != generation || !liveChatOpen) break
+            val pos = player.state.value.positionMs.coerceAtLeast(0L)
+            val jumped = kotlin.math.abs(pos - lastPos) > 8_000L
+            lastPos = pos
+            if (jumped) {
+                val targetToken = seekToken ?: mutable.value.liveChat.initialToken ?: nextToken
+                if (targetToken != null) {
+                    val page = try {
+                        provider.liveChat(actions.publicCall(), targetToken, isReplay = true, playerOffsetMs = pos)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        android.util.Log.w("LiveChat", "replay seek failed: ${e.javaClass.simpleName}: ${e.message}")
+                        null
+                    }
+                    if (gen != generation) break
+                    if (page != null) {
+                        pending.clear()
+                        pending.addAll(applyReplayPage(page, pos, reset = true))
+                        nextToken = page.continuation
+                        seekToken = page.seekContinuation ?: seekToken
+                    }
+                }
+                continue
+            }
+
+            if (pending.isNotEmpty()) {
+                val ready = mutableListOf<vibe.tube.youtube.model.LiveChatMessage>()
+                while (pending.isNotEmpty() && (pending.first().videoOffsetMs ?: 0L) <= pos + 500L) {
+                    ready += pending.removeFirst()
+                }
+                if (ready.isNotEmpty()) {
+                    mutable.update { cur ->
+                        cur.copy(
+                            liveChat = cur.liveChat.copy(
+                                messages = mergeLiveChatMessages(cur.liveChat.messages, ready, emptySet()),
+                            ),
+                        )
+                    }
+                }
+            }
+
+            val lastBufferedOffset = pending.lastOrNull()?.videoOffsetMs ?: pos
+            val tokenToFetch = nextToken
+            val needsMore = tokenToFetch != null && (pending.isEmpty() || lastBufferedOffset - pos < 10_000L)
+            if (needsMore) {
+                val page = try {
+                    provider.liveChat(actions.publicCall(), tokenToFetch, isReplay = true, playerOffsetMs = pos)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("LiveChat", "replay next failed: ${e.javaClass.simpleName}: ${e.message}")
+                    kotlinx.coroutines.delay(3_000L)
+                    null
+                }
+                if (gen != generation) break
+                if (page != null) {
+                    nextToken = page.continuation
+                    seekToken = page.seekContinuation ?: seekToken
+                    val extraUpcoming = applyReplayPage(page, pos, reset = false)
+                    pending.addAll(extraUpcoming)
+                    if (page.messages.isEmpty() && page.continuation == tokenToFetch) {
+                        kotlinx.coroutines.delay(2_000L)
+                    }
+                }
+            }
+        }
     }
 
     fun changeSort(sort: CommentSort) {
@@ -460,8 +749,8 @@ class WatchViewModel @Inject constructor(
                         params = page.comments.firstOrNull { it.id == comment.id }?.replyParams
                     }
                 }
-                if (params == null) throw vibe.tube.core.AppError.Unsupported("reply_token_unavailable")
-                actions.postReply(params!!, text.trim())
+                val replyParams = params ?: throw vibe.tube.core.AppError.Unsupported("reply_token_unavailable")
+                actions.postReply(replyParams, text.trim())
             }
                 .onSuccess {
                     if (gen != generation) return@onSuccess
@@ -476,6 +765,9 @@ class WatchViewModel @Inject constructor(
     }
 
     fun toggleLike(onLogin: () -> Unit) = rate(LikeStatus.Like, onLogin)
+
+    /** Audio only on or off: what plays now switches at once, keeping its place. */
+    fun setListenOnly(enabled: Boolean) = player.setListenOnly(enabled)
 
     fun toggleDislike(onLogin: () -> Unit) = rate(LikeStatus.Dislike, onLogin)
 
@@ -499,13 +791,6 @@ class WatchViewModel @Inject constructor(
                 events.postError(failure)
                 return@launch
             }
-            events.post(
-                when (desired) {
-                    LikeStatus.Like -> R.string.msg_liked
-                    LikeStatus.Dislike -> R.string.msg_disliked
-                    LikeStatus.Indifferent -> if (previous == LikeStatus.Dislike) R.string.msg_undisliked else R.string.msg_unliked
-                },
-            )
             reconcile(id) { info ->
                 val server = info.likeStatus
                 if (server != null && server != desired) {

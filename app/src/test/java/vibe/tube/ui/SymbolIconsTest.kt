@@ -54,7 +54,8 @@ class SymbolIconsTest {
             val expectFilled = f.name.endsWith("_filled.xml") || f.name.endsWith("_filled_morph.xml") || f.name == "ic_pause.xml"
             assertEquals("${f.name} FILL", expectFilled, filled)
         }
-        listOf("ic_brand_mark.xml", "ic_launcher_foreground.xml", "ic_artist_badge.xml").forEach {
+        // ic_brand_mark.xml was removed from the app (nothing draws it any more); the other hand-made assets remain.
+        listOf("ic_launcher_foreground.xml", "ic_artist_badge.xml").forEach {
             assertTrue("$it must stay hand-made", !File(drawables(), it).readText().contains("Material Symbols Rounded"))
         }
     }

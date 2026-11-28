@@ -34,10 +34,11 @@ internal fun ChannelAbout(state: ChannelUiState, onRetry: () -> Unit) {
                 }) + ": " + value)
             }
             (channel.links + (channel.name to "https://www.youtube.com/channel/${channel.id}")).distinct().forEach { (label, url) ->
-                Text(buildAnnotatedString { withLink(LinkAnnotation.Url(url)) { append(label.ifBlank { url }) } }, color = MaterialTheme.colorScheme.primary)
+                val decorated = vibe.tube.feature.watch.socialDescription(buildAnnotatedString { withLink(LinkAnnotation.Url(url)) { append(label.ifBlank { url }) } })
+                Text(decorated.first, inlineContent = decorated.second, color = MaterialTheme.colorScheme.primary)
             }
-            if (state.aboutLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (state.aboutError) TextButton(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
+            if (state.aboutLoading) vibe.tube.ui.components.VibeLinearProgress(Modifier.fillMaxWidth())
+            if (state.aboutError) TextButton(onClick = onRetry, shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.action_retry)) }
         }
     }
 }

@@ -133,10 +133,11 @@ fun VibetubeTheme(
     fontStyle: FontStyleSettings = FontStyleSettings(),
     displayScale: Int = 100,
     textScale: Int = 100,
+    systemDarkOverride: Boolean? = null,
     content: @Composable () -> Unit,
 ) {
     val typography = remember(fontStyle) { buildTypography(fontStyle) }
-    val systemDark = isSystemInDarkTheme()
+    val systemDark = systemDarkOverride ?: isSystemInDarkTheme()
     val dark = resolveDark(themeMode, systemDark)
     val context = LocalContext.current
     val reduced = remember { isReducedMotion(context) }

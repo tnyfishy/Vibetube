@@ -80,7 +80,7 @@ fun FontSheet(settings: AppSettings, onChange: (AppSettings.() -> AppSettings) -
 
     val scope = rememberCoroutineScope()
     val resolver = LocalFontFamilyResolver.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = vibe.tube.ui.components.rememberVibeBottomSheetState(skipPartiallyExpanded = true)
     val scroll = rememberScrollState()
     val controls = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
     var fontChanged by remember { mutableStateOf(false) }
@@ -252,6 +252,6 @@ private fun SliderRow(
             Text(label, style = MaterialTheme.typography.titleSmall)
             Text(valueText, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
         }
-        Slider(value = value, onValueChange = onChange, valueRange = range)
+        vibe.tube.ui.components.VibeSlider(value = value, onValueChange = onChange, valueRange = range)
     }
 }

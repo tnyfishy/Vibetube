@@ -2,6 +2,7 @@ package vibe.tube.youtube.parser
 
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonArray
 import vibe.tube.youtube.model.ChannelBadge
 import vibe.tube.youtube.model.ChannelItem
 import vibe.tube.youtube.model.FeedItem
@@ -11,6 +12,16 @@ import vibe.tube.youtube.model.VideoAvailability
 import vibe.tube.youtube.model.VideoItem
 
 object ItemParsers {
+    private fun membershipBadge(node: JsonElement?): Boolean = when (node) {
+        is JsonArray -> node.any(::membershipBadge)
+        is JsonObject -> {
+            val style = node.at("badgeStyle").str ?: node.at("style").str.orEmpty()
+            val label = (node.at("badgeText").str ?: node.at("label").str ?: node.at("text").str).orEmpty().lowercase()
+            style.contains("MEMBERS_ONLY") || label in setOf("members only", "members-only", "hội viên", "chỉ dành cho hội viên") ||
+                node.values.any(::membershipBadge)
+        }
+        else -> false
+    }
                                                                                                     
     fun decodeHandle(raw: String?): String? {
         if (raw == null || '%' !in raw) return raw
@@ -39,6 +50,7 @@ object ItemParsers {
         "playlistRenderer",
         "gridPlaylistRenderer",
         "compactPlaylistRenderer",
+        "backstagePostThreadRenderer",
     )
 
     private val adKeys = setOf(
@@ -77,6 +89,7 @@ object ItemParsers {
         "reelItemRenderer" -> parseReelItem(node)
         "channelRenderer", "gridChannelRenderer" -> parseChannelRenderer(node)
         "playlistRenderer", "gridPlaylistRenderer", "compactPlaylistRenderer" -> parsePlaylistRenderer(node)
+        "backstagePostThreadRenderer" -> PostParser.parse(node)
         else -> null
     }
 
@@ -113,7 +126,7 @@ object ItemParsers {
         node.at("thumbnailOverlays").list().forEach {
             if (it.at("thumbnailOverlayTimeStatusRenderer").at("style").str == "LIVE") live = true
         }
-        var members = false
+        var members = membershipBadge(node.at("badges"))
         node.at("badges").list().forEach {
             if (it.at("metadataBadgeRenderer").at("style").str == "BADGE_STYLE_TYPE_LIVE_NOW") live = true
             val style = it.at("metadataBadgeRenderer").at("style").str.orEmpty()
@@ -147,6 +160,7 @@ object ItemParsers {
             isLive = live,
             isShort = false,
             watchedPercent = progress,
+            resumeSeconds = node.at("navigationEndpoint").at("watchEndpoint").at("startTimeSeconds").int?.takeIf { it > 0 },
             setVideoId = node.at("setVideoId").str,
             availability = availability,
             playlistIndex = node.at("index").textOf()?.toIntOrNull(),
@@ -169,11 +183,12 @@ object ItemParsers {
                 var duration: String? = null
                 var progress: Int? = null
                 var live = false
+                val members = membershipBadge(image) || membershipBadge(meta.at("metadata"))
                 image.at("thumbnailViewModel").at("overlays").list().forEach { overlay ->
                     overlay.at("thumbnailBottomOverlayViewModel").at("badges").list().forEach { b ->
                         val badge = b.at("thumbnailBadgeViewModel")
                         val text = badge.at("text").str
-                        if (text != null) {
+                        if (text != null && !membershipBadge(badge)) {
                             if (badge.at("badgeStyle").str.orEmpty().contains("LIVE") || text.equals("LIVE", true)) live = true
                             else if (duration == null) duration = text
                         }
@@ -211,7 +226,9 @@ object ItemParsers {
                     viewCountText = secondRow.getOrNull(0),
                     publishedText = secondRow.getOrNull(1),
                     isLive = live,
+                    membersOnly = members,
                     watchedPercent = progress,
+                    resumeSeconds = node.at("rendererContext").firstObject("watchEndpoint").at("startTimeSeconds").int?.takeIf { it > 0 },
                     setVideoId = node.firstString("setVideoId"),
                     channelBadge = if (hasChannelRow) badgeOf(rows.getOrNull(0)) else ChannelBadge.None,
                 )

@@ -160,13 +160,22 @@ private fun GlassFill(
         return
     }
     val self = remember { arrayOfNulls<LayoutCoordinates>(1) }
-    // Bumped whenever the surface moves (hide-on-scroll, reveal, chip drag) so the slice is re-aligned.
+    val lastPos = remember { arrayOf<Offset?>(null) }
+    // Bumped only when the surface position actually moves so idle frames never re-draw the blur layer.
     var moved by remember { mutableIntStateOf(0) }
-    val radius = with(LocalDensity.current) { 28.dp.toPx() }
+    val radius = with(LocalDensity.current) { 40.dp.toPx() }
     Box(
         modifier
             .background(base, shape)
-            .onGloballyPositioned { self[0] = it; moved++ }
+            .onGloballyPositioned { coords ->
+                self[0] = coords
+                val src = backdrop.coordinates
+                val pos = if (src != null && src.isAttached && coords.isAttached) src.localPositionOf(coords, Offset.Zero) else null
+                if (pos != lastPos[0]) {
+                    lastPos[0] = pos
+                    moved++
+                }
+            }
             .graphicsLayer {
                 renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
                 this.shape = shape
@@ -185,7 +194,8 @@ private fun GlassFill(
     Box(modifier.background(tint.copy(alpha = GLASS_TINT_ALPHA), shape))
 }
 
-private const val GLASS_TINT_ALPHA = 0.55f
+// Dense enough that busy content under the bar never competes with its icons and labels, light enough to stay glass.
+private const val GLASS_TINT_ALPHA = 0.74f
 private const val FROSTED_CHIP_ALPHA = 0.6f
 
 /**
@@ -244,9 +254,16 @@ fun NavBarRow(
 ) {
     BoxWithConstraints(modifier) {
         val labelFit = rememberNavLabelSize(entries.map { it.label }, maxWidth / entries.size.coerceAtLeast(1))
+        val indicatorColor = MaterialTheme.colorScheme.secondaryContainer
+        val reduced = LocalReducedMotion.current
         Row(Modifier.fillMaxWidth().fillMaxHeight()) {
             entries.forEachIndexed { index, entry ->
                 val selected = index == selectedIndex
+                val pillProgress by animateFloatAsState(
+                    targetValue = if (selected) 1f else 0f,
+                    animationSpec = if (reduced) snap() else MaterialTheme.motionScheme.fastSpatialSpec(),
+                    label = "navPill",
+                )
                 Column(
                     Modifier
                         .weight(1f)
@@ -256,8 +273,26 @@ fun NavBarRow(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    // No pill and no morph: the selected tab swaps to its filled symbol at once.
-                    MorphingSymbol(entry.icon, entry.iconSelected, { if (selected) 1f else 0f }, null, Modifier.size(iconSize * entry.iconScale))
+                    Box(
+                        Modifier
+                            .size(width = 56.dp, height = 30.dp)
+                            .drawBehind {
+                                val p = pillProgress.coerceIn(0f, 1.15f)
+                                if (p > 0.01f) {
+                                    val w = size.width * (0.45f + 0.55f * p).coerceAtMost(size.width)
+                                    val left = (size.width - w) / 2f
+                                    drawRoundRect(
+                                        color = indicatorColor.copy(alpha = p.coerceIn(0f, 1f)),
+                                        topLeft = Offset(left, 0f),
+                                        size = Size(w, size.height),
+                                        cornerRadius = CornerRadius(size.height / 2f),
+                                    )
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MorphingSymbol(entry.icon, entry.iconSelected, { if (selected) 1f else 0f }, null, Modifier.size(iconSize * entry.iconScale))
+                    }
                     if (showLabels) {
                         Spacer(Modifier.height(2.dp))
                         NavLabel(

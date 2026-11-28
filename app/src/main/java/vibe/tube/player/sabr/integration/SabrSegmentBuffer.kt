@@ -48,8 +48,9 @@ class SabrSegmentBuffer {
                 }
 
                 if (next == null) {
+                    if (totalRead > 0) return totalRead
                     if (closed.get() || (endOfStream.get() && queue.isEmpty())) {
-                        return if (totalRead > 0) totalRead else -1
+                        return -1
                     }
                     continue
                 }
@@ -62,7 +63,8 @@ class SabrSegmentBuffer {
                 currentOffset = 0
             }
 
-            val chunk = currentChunk!!
+            if (closed.get()) return if (totalRead > 0) totalRead else -1
+            val chunk = currentChunk ?: return if (totalRead > 0) totalRead else -1
             val available = chunk.size - currentOffset
             val toRead = minOf(available, length - totalRead)
             System.arraycopy(chunk, currentOffset, buffer, offset + totalRead, toRead)
@@ -75,8 +77,8 @@ class SabrSegmentBuffer {
     fun close() {
         closed.set(true)
         queue.clear()
-        currentChunk = null
-        currentOffset = 0
+        // Wake any reader currently blocked in queue.poll(250, MILLISECONDS) immediately.
+        queue.offer(ByteArray(0))
     }
 
     fun reset() {

@@ -1,5 +1,7 @@
 package vibe.tube.ui
 
+import kotlinx.coroutines.launch
+
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,6 +42,28 @@ import vibe.tube.feature.watch.clearFocusOnOutsideTap
 class CommentsUiTest {
 
     @get:Rule val rule = createComposeRule()
+
+    @Test fun shortsCreatorHeartNoticeAppearsInsideTheModalWindow() {
+        val comment = vibe.tube.youtube.model.Comment("heart", "Viewer", null, null, "Hello", null, null, null,
+            false, false, false, false, null, creatorHeart = true)
+        rule.setContent {
+            val snackbar = androidx.compose.runtime.remember { androidx.compose.material3.SnackbarHostState() }
+            val scope = androidx.compose.runtime.rememberCoroutineScope()
+            androidx.compose.runtime.CompositionLocalProvider(
+                vibe.tube.ui.components.LocalAppSnackbar provides snackbar,
+                vibe.tube.feature.watch.LocalCommentNotice provides { _, icon ->
+                    scope.launch { snackbar.showSnackbar(vibe.tube.ui.components.IconSnackbarVisuals("Creator heart notice", icon!!)) }
+                },
+            ) {
+                vibe.tube.feature.shorts.ShortsCommentsWindow({}) {
+                    vibe.tube.feature.watch.CommentItem(comment, null, false, {}, {}, { _, _ -> })
+                }
+            }
+        }
+        rule.onNodeWithContentDescription("Hearted by the creator").performClick()
+        rule.onNode(androidx.compose.ui.test.hasText("Creator heart notice") and
+            androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.isDialog())).assertExists()
+    }
 
     @Test fun reactionIconsStayAlignedWithAndWithoutLikeCounts() {
         val comment = vibe.tube.youtube.model.Comment("empty", "Viewer", null, null, "Question", null, null, null,

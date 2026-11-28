@@ -60,17 +60,17 @@ class AppUpdater @Inject constructor(
     fun check() {
         if (mutable.value.busy) return
         task = viewModelScope.launch {
-            mutable.value = UpdateState(busy = true)
+            mutable.update { UpdateState(busy = true) }
             try {
                 val manifest = source.fetch { activeCall = it }
                 if (manifest == null || manifest.versionCode <= BuildConfig.VERSION_CODE) {
-                    mutable.value = UpdateState(message = R.string.update_current)
+                    mutable.update { UpdateState(message = R.string.update_current) }
                 } else {
                     check(manifest.validate(BuildConfig.APPLICATION_ID, BuildConfig.VERSION_CODE.toLong(), Build.VERSION.SDK_INT))
-                    mutable.value = UpdateState(manifest = manifest)
+                    mutable.update { UpdateState(manifest = manifest) }
                 }
             } catch (e: CancellationException) { mutable.update { it.copy(busy = false, progress = null) }; throw e }
-            catch (_: Exception) { mutable.value = UpdateState(message = R.string.update_check_failed) }
+            catch (_: Exception) { mutable.update { UpdateState(message = R.string.update_check_failed) } }
         }
     }
 
@@ -82,7 +82,7 @@ class AppUpdater @Inject constructor(
             try {
                 withContext(Dispatchers.IO) {
                     check(manifest.validate(BuildConfig.APPLICATION_ID, BuildConfig.VERSION_CODE.toLong(), Build.VERSION.SDK_INT))
-                    part.parentFile!!.mkdirs()
+                    part.parentFile?.mkdirs()
                     part.delete(); apk.delete()
                     val call = http.newCall(Request.Builder().url(manifest.apkUrl).build()).also { activeCall = it }
                     val cancellation = currentCoroutineContext().job.invokeOnCompletion { if (it != null) call.cancel() }

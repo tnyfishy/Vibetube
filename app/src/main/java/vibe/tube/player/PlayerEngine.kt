@@ -29,6 +29,14 @@ interface QueueHandler {
     fun sessionQueue(): List<VideoItem> = emptyList()
     fun sessionPlayWhenReady(value: Boolean) {}
     fun stopPlayback() {}
+    /** Timeline offset (ms) to add to raw player position/bufferedPosition (non-zero for resumed/seeked SABR). */
+    fun sessionPositionOffsetMs(): Long = 0L
+    /** Known media duration (ms) fallback when ExoPlayer reports [C.TIME_UNSET]. */
+    fun sessionDurationMs(): Long = C.TIME_UNSET
+    /** True when [sessionSeekTo] can seek the active stream even if ExoPlayer marks the progressive pipe unseekable (SABR). */
+    fun sessionCanSeek(): Boolean = false
+    /** Intercepts MediaSession/notification seeks for non-seekable progressive SABR streams; returns true if handled. */
+    fun sessionSeekTo(positionMs: Long): Boolean = false
 }
 
 @Singleton
@@ -52,7 +60,8 @@ class PlayerEngine @Inject constructor(@ApplicationContext private val context: 
                     .setAudioCapabilities(androidx.media3.exoplayer.audio.AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
                     .setEnableFloatOutput(false)
                     .setAudioProcessors(arrayOf(equalizer)).build()
-        }.setEnableDecoderFallback(true))
+        }.setEnableDecoderFallback(true)
+            .forceEnableMediaCodecAsynchronousQueueing())
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -143,6 +152,26 @@ class PlayerEngine @Inject constructor(@ApplicationContext private val context: 
         endTransition()
         if (playerHolder.isInitialized()) runCatching { playerHolder.value.release() }
     }
+
+    companion object {
+        private val codecsWarmed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * Pre-populates Media3's MediaCodecInfo cache on a low-priority background thread at app
+         * startup (matching PureTuber's `warmDecoderInfoCache`), shaving first-frame decoder lookup time.
+         */
+        fun warmCodecsAsync() {
+            if (!codecsWarmed.compareAndSet(false, true)) return
+            Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                for (mime in listOf("video/x-vnd.on2.vp9", "video/avc", "video/av01", "audio/opus", "audio/mp4a-latm")) {
+                    runCatching {
+                        androidx.media3.exoplayer.mediacodec.MediaCodecUtil.warmDecoderInfoCache(mime, false, false)
+                    }
+                }
+            }, "vibetube-codec-warmup").apply { isDaemon = true }.start()
+        }
+    }
 }
 
 internal class QueueAwarePlayer(player: Player, private val engine: PlayerEngine) : ForwardingSimpleBasePlayer(player) {
@@ -156,6 +185,14 @@ internal class QueueAwarePlayer(player: Player, private val engine: PlayerEngine
         if (engine.queueHandler?.hasPrevious() == true) commands.add(Player.COMMAND_SEEK_TO_PREVIOUS).add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
         else commands.remove(Player.COMMAND_SEEK_TO_PREVIOUS).remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
         
+        val handler = engine.queueHandler
+        val canSessionSeek = !engine.inTransition && handler?.sessionCanSeek() == true
+        if (canSessionSeek) {
+            commands.add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+                .add(Player.COMMAND_SEEK_BACK)
+                .add(Player.COMMAND_SEEK_FORWARD)
+                .add(Player.COMMAND_SEEK_TO_DEFAULT_POSITION)
+        }
         commands.remove(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
         val builder = delegate.buildUpon().setAvailableCommands(commands.build())
         if (engine.inTransition) {
@@ -167,13 +204,34 @@ internal class QueueAwarePlayer(player: Player, private val engine: PlayerEngine
                 .setPlaybackState(Player.STATE_BUFFERING).setPlayerError(null).setIsLoading(true)
                 .setPlayWhenReady(engine.transitionPlayWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
         }
-        val queue = engine.queueHandler?.sessionQueue().orEmpty()
+        val offsetMs = if (engine.inTransition) 0L else (handler?.sessionPositionOffsetMs() ?: 0L).coerceAtLeast(0L)
+        val knownDurationMs = if (engine.inTransition) C.TIME_UNSET else (handler?.sessionDurationMs() ?: C.TIME_UNSET)
+        if (!engine.inTransition && offsetMs > 0L) {
+            val basePos = delegate.contentPositionMsSupplier
+            val baseBuf = delegate.contentBufferedPositionMsSupplier
+            builder.setContentPositionMs {
+                val p = basePos.get().coerceAtLeast(0L) + offsetMs
+                if (knownDurationMs > 0L) p.coerceIn(0L, knownDurationMs) else p
+            }
+            builder.setContentBufferedPositionMs {
+                val b = baseBuf.get().coerceAtLeast(0L) + offsetMs
+                if (knownDurationMs > 0L) b.coerceIn(0L, knownDurationMs) else b
+            }
+        }
+        val queue = handler?.sessionQueue().orEmpty()
         val currentItem = if (engine.inTransition) engine.transitionItem else delegate.playlist.getOrNull(delegate.currentMediaItemIndex)?.mediaItem
         val index = queue.indexOfFirst { it.id == currentItem?.mediaId }
         if (index >= 0) {
-            val currentData = if (engine.inTransition) {
+            val rawCurrentData = if (engine.inTransition) {
                 SimpleBasePlayer.MediaItemData.Builder("pending:" + currentItem!!.mediaId).setMediaItem(currentItem).setMediaMetadata(currentItem.mediaMetadata).build()
             } else delegate.playlist[delegate.currentMediaItemIndex]
+            val overrideDuration = !engine.inTransition && knownDurationMs > 0L && (offsetMs > 0L || rawCurrentData.durationUs == C.TIME_UNSET)
+            val currentData = if (!engine.inTransition && (canSessionSeek || overrideDuration)) {
+                rawCurrentData.buildUpon().apply {
+                    if (overrideDuration) setDurationUs(knownDurationMs * 1_000L)
+                    if (canSessionSeek) setIsSeekable(true)
+                }.build()
+            } else rawCurrentData
             builder.setPlaylist(queue.map { video ->
                 if (video.id == currentItem?.mediaId) currentData else {
                     val item = MediaItem.Builder().setMediaId(video.id).setMediaMetadata(MediaMetadata.Builder()
@@ -182,6 +240,18 @@ internal class QueueAwarePlayer(player: Player, private val engine: PlayerEngine
                         .setDurationUs(video.durationSeconds?.toLong()?.times(1_000_000L) ?: C.TIME_UNSET).build()
                 }
             }).setCurrentMediaItemIndex(index)
+        } else if (!engine.inTransition && delegate.currentMediaItemIndex in delegate.playlist.indices) {
+            val existing = delegate.playlist[delegate.currentMediaItemIndex]
+            val needsDuration = knownDurationMs > 0L && (offsetMs > 0L || existing.durationUs == C.TIME_UNSET)
+            val needsSeekable = canSessionSeek && !existing.isSeekable
+            if (needsDuration || needsSeekable) {
+                val updated = delegate.playlist.toMutableList()
+                updated[delegate.currentMediaItemIndex] = existing.buildUpon().apply {
+                    if (needsDuration) setDurationUs(knownDurationMs * 1_000L)
+                    if (needsSeekable) setIsSeekable(true)
+                }.build()
+                builder.setPlaylist(updated)
+            }
         }
         return builder.build()
     }
@@ -196,7 +266,12 @@ internal class QueueAwarePlayer(player: Player, private val engine: PlayerEngine
         when (seekCommand) {
             Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> engine.queueHandler?.next()
             Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> engine.queueHandler?.previous()
-            else -> return super.handleSeek(player.currentMediaItemIndex, positionMs, seekCommand)
+            else -> {
+                if (engine.queueHandler?.sessionSeekTo(positionMs) == true) {
+                    return com.google.common.util.concurrent.Futures.immediateVoidFuture()
+                }
+                return super.handleSeek(player.currentMediaItemIndex, positionMs, seekCommand)
+            }
         }
         return com.google.common.util.concurrent.Futures.immediateVoidFuture()
     }

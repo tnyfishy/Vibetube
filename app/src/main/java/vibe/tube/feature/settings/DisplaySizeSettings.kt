@@ -18,10 +18,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -49,7 +47,6 @@ import vibe.tube.ui.components.LocalVideoActions
 import vibe.tube.ui.components.NavBarEntry
 import vibe.tube.ui.components.NavBarRow
 import vibe.tube.ui.components.NoOpVideoActions
-import vibe.tube.ui.components.SearchHeaderRow
 import vibe.tube.ui.components.TooltipIconButton
 import vibe.tube.ui.components.VideoCard
 import vibe.tube.ui.theme.EffectiveScale
@@ -68,7 +65,7 @@ fun DisplaySizeSheet(settings: AppSettings, onChange: (AppSettings.() -> AppSett
     var text by remember { mutableIntStateOf(settings.textScale) }
     val scale = rememberEffectiveScale(display, text)
     val systemFont = (LocalDeviceDensity.current ?: androidx.compose.ui.platform.LocalDensity.current).fontScale
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState = vibe.tube.ui.components.rememberVibeBottomSheetState(skipPartiallyExpanded = true)
     val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
 
     fun finish() {
@@ -131,7 +128,7 @@ private fun ScaleSlider(label: String, value: Int, range: IntRange, note: String
             Text(label, style = MaterialTheme.typography.titleSmall)
             Text("$value%", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
         }
-        Slider(
+        vibe.tube.ui.components.VibeSlider(
             value = value.toFloat(),
             onValueChange = { onChange((it / UiScaling.STEP).roundToInt() * UiScaling.STEP) },
             valueRange = range.first.toFloat()..range.last.toFloat(),
@@ -165,20 +162,9 @@ internal fun FeedPreview(scale: EffectiveScale, settings: AppSettings, modifier:
             CompositionLocalProvider(LocalVideoActions provides NoOpVideoActions) {
                 Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize().clearAndSetSemantics { }) {
                     Column(Modifier.fillMaxSize()) {
-                        SearchHeaderRow(
-                            title = stringResource(R.string.app_name),
-                            onSearch = {},
-                            modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.xs, bottom = Spacing.sm),
-                            wordmark = true,
-                            shown = { false },
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                TooltipIconButton(VIcon.Notifications, stringResource(R.string.notifications_title), {}, iconSize = vibe.tube.feature.home.HeaderIconSize)
-                                Box(Modifier.padding(horizontal = 7.dp)) {
-                                    Avatar(null, vibe.tube.feature.home.HeaderAvatarSize, shape = androidx.compose.material3.MaterialShapes.Cookie12Sided.toShape())
-                                }
-                            }
-                        }
+                        // The real browse header, so the preview shows exactly what Home will look like at this size.
+                        vibe.tube.feature.home.BrowseHeader(signedIn = true, avatarUrl = null, unseen = 0,
+                            onSearch = {}, onLogin = {}, onAccount = {}, onNotifications = {})
                         Column(
                             Modifier.weight(1f).fillMaxWidth().clipToBounds().padding(horizontal = Spacing.gutter),
                             verticalArrangement = Arrangement.spacedBy(Spacing.sm),

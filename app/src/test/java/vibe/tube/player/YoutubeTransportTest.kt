@@ -91,6 +91,19 @@ class YoutubeTransportTest {
         data.open(DataSpec.Builder().setUri("https://rr1.googlevideo.com/videoplayback?id=a&clen=4000000000").build())
         assertEquals(DataSpec.HTTP_METHOD_POST, upstream.spec.httpMethod)
         assertArrayEquals(YoutubeRequests.body(), upstream.spec.httpBody)
+        assertEquals(YoutubeRequests.CONTENT_TYPE, upstream.spec.httpRequestHeaders["Content-Type"])
+        data.close()
+    }
+    @Test fun existingContentTypeHeaderIsPreserved() {
+        val upstream = Upstream()
+        val data = YoutubeDataSource(upstream)
+        data.open(
+            DataSpec.Builder()
+                .setUri("https://rr1.googlevideo.com/videoplayback?id=a&clen=4000")
+                .setHttpRequestHeaders(mapOf("Content-Type" to "application/x-protobuf"))
+                .build(),
+        )
+        assertEquals("application/x-protobuf", upstream.spec.httpRequestHeaders["Content-Type"])
         data.close()
     }
 }

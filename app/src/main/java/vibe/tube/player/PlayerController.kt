@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -80,8 +81,9 @@ class PlayerController @Inject constructor(
     private val actions: AccountActions,
     private val events: UiEvents,
     private val watchHistory: WatchHistorySync,
-    okHttp: OkHttpClient,
+    private val okHttp: OkHttpClient,
     poTokens: vibe.tube.youtube.potoken.PoTokenMinter,
+    private val youtubeResume: vibe.tube.data.repo.YouTubeResume,
 ) : QueueHandler {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -94,20 +96,74 @@ class PlayerController @Inject constructor(
     private var currentPlan: MediaPlan? = null
     init {
         PlayerCache.openAsync(context)
+        CronetSupport.initAsync(context)
+        PlayerEngine.warmCodecsAsync()
         // A SABR session that cannot recover is a verdict on the session, not on the client: re-resolve without it.
         builder.onSabrFailed = {
             scope.launch {
                 val video = mutable.value.current
                 if (video != null && currentPlan?.kind == PlanKind.Sabr && mutable.value.phase != PlayerPhase.Error) {
-                    failedClients += StreamResolver.SABR_CLIENT
                     log.warn(requestSeq, video.id, "sabr-failed")
-                    recover(video, engine.player.currentPosition.coerceAtLeast(0), "sabr-failed")
+                    fallbackFromSabr(video, effectivePositionMs(), "sabr-failed")
                 }
             }
         }
+        builder.onSabrAnchored = { engine.refreshSession() }
     }
     private val mutable = MutableStateFlow(PlayerUiState(ambientFullscreen = settings.latest.value.ambientFullscreen))
     val state: StateFlow<PlayerUiState> = mutable.asStateFlow()
+
+    private val preloader = StreamPreloader(
+        scope = scope,
+        resolveVideo = { video ->
+            val ctx = session.currentContext()
+            val auth = ctx?.let { c -> session.authFor(c.accountId) }
+                ?.takeIf { session.authState.value is vibe.tube.account.AuthState.Verified }
+            val result = kotlinx.coroutines.withTimeoutOrNull(PRELOAD_RESOLVE_TIMEOUT_MS) {
+                resolver.resolve(video.id, settings.latest.value.contentLocale(), auth, emptySet(), channelId = video.channelId)
+            }
+            (result as? ResolveResult.Playable)?.media
+        },
+        warmMedia = { media ->
+            val plan = planFor(media, null, null, allowSabr = true).plan
+            if (plan != null) StreamWarmup.warm(okHttp, media, plan)
+        },
+        canRunIdle = {
+            val phase = mutable.value.phase
+            !phase.isBusy && !engine.inTransition
+        },
+        isCurrentVideo = { id -> mutable.value.current?.id == id },
+    )
+
+    fun preloadTouchDown(video: VideoItem) = preloader.onTouchDown(video)
+
+    fun cancelPreloadTouchDown(videoId: String) = preloader.cancelTouchDown(videoId)
+
+    fun preloadVisible(videos: List<VideoItem>, limit: Int = StreamPreloader.DEFAULT_IDLE_LIMIT) =
+        preloader.preloadVisible(videos, limit)
+
+    private fun sabrOffsetMs(): Long =
+        if (currentPlan?.kind == PlanKind.Sabr) (builder.sabr?.baseOffsetMs ?: 0L) else 0L
+
+    override fun sessionPositionOffsetMs(): Long = sabrOffsetMs()
+
+    override fun sessionDurationMs(): Long = durationOf().takeIf { it > 0L } ?: C.TIME_UNSET
+
+    override fun sessionCanSeek(): Boolean =
+        currentPlan?.kind == PlanKind.Sabr && builder.sabr != null && durationOf() > 0L
+
+    override fun sessionSeekTo(positionMs: Long): Boolean {
+        if (currentPlan?.kind != PlanKind.Sabr || builder.sabr == null) return false
+        seekTo(positionMs)
+        return true
+    }
+
+    private fun effectivePositionMs(): Long {
+        val raw = engine.player.currentPosition.coerceAtLeast(0L)
+        val pos = raw + sabrOffsetMs()
+        val dur = durationOf()
+        return if (dur > 0L) pos.coerceIn(0L, dur) else pos
+    }
 
     private val tuningPrefs = context.getSharedPreferences("player_tuning", Context.MODE_PRIVATE)
     private val effects = AudioEffects(context.getSharedPreferences("audio_effects", Context.MODE_PRIVATE))
@@ -203,7 +259,11 @@ class PlayerController @Inject constructor(
                 Player.STATE_BUFFERING -> mutable.update {
                     if (it.phase == PlayerPhase.Error || (it.phase == PlayerPhase.Recovering && !startedOk)) it else it.copy(phase = PlayerPhase.Buffering)
                 }
-                Player.STATE_READY -> mutable.update { it.copy(phase = PlayerPhase.Ready, durationMs = durationOf(), error = null) }
+                Player.STATE_READY -> {
+                    mutable.update { it.copy(phase = PlayerPhase.Ready, durationMs = durationOf(), error = null) }
+                    if (currentPlan?.kind == PlanKind.Sabr) engine.refreshSession()
+                    preloader.onPlayerIdle()
+                }
                 Player.STATE_ENDED -> onEnded()
                 else -> Unit
             }
@@ -253,16 +313,21 @@ class PlayerController @Inject constructor(
         registerHeadphoneAutoplay()
         registerNetworkRecovery()
         scope.launch {
+            settings.latest.map { listOf(it.captionAi, it.aiEnabled, it.captionBilingual) }.distinctUntilChanged().drop(1).collect {
+                val s = mutable.value
+                s.captions.firstOrNull { c -> c.id == s.selectedCaption }?.let { applyCaption(it, userInitiated = false) }
+            }
+        }
+        scope.launch {
+            settings.latest.map { it.listenOnly }.distinctUntilChanged().drop(1).collect {
+                invalidateNext()
+                if (mutable.value.current != null && currentMedia != null && !mutable.value.staged) replanCurrent("listen-only")
+            }
+        }
+        scope.launch {
             settings.latest.map { it.audioQuality }.distinctUntilChanged().drop(1).collect {
                 invalidateNext()
-                val video = mutable.value.current
-                val media = currentMedia
-                if (video != null && media != null && mutable.value.phase == PlayerPhase.Ready) {
-                    resumePaused = !engine.player.playWhenReady
-                    val position = engine.player.currentPosition.coerceAtLeast(0)
-                    engine.beginTransition(25_000L, video, !resumePaused)
-                    startPlayback(media, video, position)
-                }
+                if (mutable.value.current != null && currentMedia != null && mutable.value.phase == PlayerPhase.Ready) replanCurrent("audio-quality")
             }
         }
         scope.launch {
@@ -321,7 +386,17 @@ class PlayerController @Inject constructor(
         }
     }
 
-    private fun durationOf(): Long = engine.player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+    private fun durationOf(): Long {
+        if (currentPlan?.kind == PlanKind.Sabr) {
+            return currentPlan?.sabr?.durationMs?.takeIf { it > 0L }
+                ?: (currentMedia?.durationSeconds ?: 0L).takeIf { it > 0L }?.times(1000L)
+                ?: engine.player.duration.takeIf { it != C.TIME_UNSET && it > 0L }?.plus(sabrOffsetMs())
+                ?: 0L
+        }
+        return engine.player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+            ?: (currentMedia?.durationSeconds ?: 0L).takeIf { it > 0L }?.times(1000L)
+            ?: 0L
+    }
 
     fun play(video: VideoItem, queue: List<VideoItem> = emptyList(), playlistId: String? = null, startAtMs: Long? = null) {
         queueJob?.cancel()
@@ -335,7 +410,6 @@ class PlayerController @Inject constructor(
         if (now.current?.id != video.id) suggestedNext = null
         if (now.visible && !now.staged && now.current?.id == video.id && playlistId == null) {
             vibe.tube.ui.components.PlayerLaunch.clear()
-
             mutable.update { it.copy(expanded = expand, fullscreen = false) }
             if (now.phase == PlayerPhase.Error || (now.phase == PlayerPhase.Idle && engine.player.mediaItemCount == 0)) retry()
             else if (startAtMs != null) seekTo(startAtMs)
@@ -515,7 +589,7 @@ class PlayerController @Inject constructor(
         val locale = settings.latest.value.contentLocale()
         val task = scope.async {
             try {
-                val result = kotlinx.coroutines.withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { resolver.resolve(next.id, locale, auth, emptySet()) }
+                val result = kotlinx.coroutines.withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { resolver.resolve(next.id, locale, auth, emptySet(), channelId = next.channelId) }
                 (result as? ResolveResult.Playable)?.media
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) { null }
@@ -531,13 +605,26 @@ class PlayerController @Inject constructor(
                 log.step(requestSeq, next.id, "prefetch_unavailable")
                 return@launch
             }
-            val cap = defaultCap()
-            val plan = MediaPlanner.plan(media, cap.maxHeight, MediaPlanner.audioTrackFor(media, settings.latest.value.appLanguage()),
-                allowWebm = !avoidWebm, maxFps = cap.maxFps, audioQuality = settings.latest.value.audioQuality, decodable = CodecSupport::canDecode) ?: return@launch
+            // The next track is planned exactly as the current one.
+            val plan = planFor(media, null, null, allowSabr = false).plan
+            val sabrOffer = media.sabr
+            val sabrBetter = sabrOffer != null && (
+                plan == null ||
+                    (!listensOnly(media) && (plan.height ?: 0) < StreamResolver.UPGRADE_FLOOR && sabrOffer.maxHeight > (plan.height ?: 0))
+                )
+            if (sabrBetter) {
+                log.step(requestSeq, next.id, "prefetch_defer_sabr", "direct=${plan?.height ?: 0} sabr=${sabrOffer.maxHeight}")
+                planFor(media, null, null, allowSabr = true).plan?.let { sabrPlan ->
+                    scope.launch(Dispatchers.IO) { StreamWarmup.warm(okHttp, media, sabrPlan) }
+                }
+                return@launch
+            }
+            if (plan == null) return@launch
             
             try {
                 preparedNext = PreparedNext(ticket, media, plan)
                 engine.player.addMediaSource(builder.build(plan, media, next))
+                scope.launch(Dispatchers.IO) { StreamWarmup.warm(okHttp, media, plan) }
                 engine.refreshSession()
                 log.step(requestSeq, next.id, "next_source_queued", "client=${media.clientName} height=${plan.height}")
             } catch (e: CancellationException) { throw e }
@@ -567,6 +654,7 @@ class PlayerController @Inject constructor(
         if (item?.mediaId != ticket.target.id || engine.player.currentMediaItemIndex == 0 || ticket.owner != requestSeq) return
         if (ticket.scopeKey != scopeKey()) { invalidateNext(); return }
         rememberPrevious(ticket.target)
+        if (!mutable.value.tuningRemembered) resetTuning()
         val old = mutable.value
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) recordFinished(old)
         preparedNext = null; pendingNext = null
@@ -592,8 +680,9 @@ class PlayerController @Inject constructor(
             bufferedMs = engine.player.bufferedPosition.coerceAtLeast(0), isPlaying = engine.player.isPlaying,
             qualities = MediaPlanner.availableHeights(prepared.media), selectedHeight = null, activeHeight = prepared.plan.height,
             audioTracks = MediaPlanner.audioTracks(prepared.media), selectedAudioTrack = prepared.plan.audio?.audioTrackId,
+            audioOnly = prepared.plan.kind == PlanKind.AudioOnly,
             captions = emptyList(), selectedCaption = null, captionTranslations = emptyList(), captionLoading = false,
-            isLive = prepared.media.isLive, clientName = prepared.media.clientName, publishedAt = prepared.media.publishedAt,
+            isLive = prepared.media.isLive, clientName = prepared.media.clientName, publishedAt = prepared.media.publishedAt, storyboard = prepared.media.storyboard,
             loopStartMs = null, loopEndMs = null, videoAspect = 16f / 9f,
         )
         
@@ -637,20 +726,24 @@ class PlayerController @Inject constructor(
     }
 
     private fun load(video: VideoItem, startPositionMs: Long?, keepSelection: Boolean = false, reason: String = "reload", resolve: Boolean = true) {
+        preloader.cancelIdle()
         rememberPrevious(video)
+        persistProgress()
         builder.releaseSabr()
         val adopted = pendingNext?.takeIf { !keepSelection && it.target.id == video.id && it.scopeKey == scopeKey() && it.owner == requestSeq }
         invalidateNext(keep = adopted, removeSource = false)
         loadJob?.cancel()
         watchdogJob?.cancel()
         rebufferJob?.cancel()
-        persistProgress()
         if (mutable.value.current?.id != video.id) suggestedNext = null
+        // Without "remember", a speed or pitch the viewer picked belongs to the video it was picked on.
+        if (!keepSelection && !mutable.value.tuningRemembered && mutable.value.current?.id != video.id) resetTuning()
         val request = ++requestSeq
         log.start(request, video.id, reason)
         if (resumeStore.get(scopeKey())?.videoId != video.id) resumeStore.clear(scopeKey())
         recoveredFor = if (keepSelection) recoveredFor else null
         currentMedia = null
+        currentPlan = null
         startedOk = false
         if (!keepSelection) {
             stallRetries = 0
@@ -683,6 +776,7 @@ class PlayerController @Inject constructor(
                 captionLoading = false,
                 isPlaying = false,
                 publishedAt = if (keepSelection) it.publishedAt else null,
+                storyboard = if (keepSelection) it.storyboard else null,
                 loopStartMs = if (keepSelection) it.loopStartMs else null,
                 loopEndMs = if (keepSelection) it.loopEndMs else null,
                 
@@ -704,7 +798,10 @@ class PlayerController @Inject constructor(
                 var resume = startPositionMs
 
                 val result = kotlinx.coroutines.withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                    resume = startPositionMs ?: history.resumePosition(scopeKey(), video.id)
+                    // Signed in, the account's own resume point leads: it follows playback on every device.
+                    resume = startPositionMs ?: youtubeResume.positionMs(video.id)
+                        ?: video.resumeSeconds?.let { it * 1000L }?.takeIf { it >= LocalHistoryRepository.MIN_RESUME_MS && !video.isShort }
+                        ?: history.resumePosition(scopeKey(), video.id)
                     val ctx = session.currentContext()
                     val auth = ctx?.let { c -> session.authFor(c.accountId) }?.takeIf { session.authState.value is vibe.tube.account.AuthState.Verified }
                     log.step(request, video.id, "resolving", "skip=${failedClients.joinToString(",").ifEmpty { "-" }} auth=${auth != null} adopt_next=${adopted != null}")
@@ -712,7 +809,7 @@ class PlayerController @Inject constructor(
                         adopted.scopeKey == scopeKey() && mediaFresh(it, adopted.createdAt)
                     } else null
                     ready?.let { ResolveResult.Playable(it) }
-                        ?: resolver.resolve(video.id, settings.latest.value.contentLocale(), auth, failedClients.toSet())
+                        ?: resolver.resolve(video.id, settings.latest.value.contentLocale(), auth, failedClients.toSet(), channelId = video.channelId)
                 }
                 kotlin.coroutines.coroutineContext.ensureActive()
                 if (!isCurrent(request, video)) return@launch
@@ -760,11 +857,13 @@ class PlayerController @Inject constructor(
 
     private fun recoverStall(video: VideoItem) {
         if (mutable.value.current?.id != video.id) return
-        markClientFailed()
+        // A first stall is usually one googlevideo connection hung on a mobile link, not a bad client: the same client
+        // on fresh connections starts at once, where failing over may land on a slower deciphering client.
+        if (stallRetries > 0) markClientFailed()
         if (stallRetries < MAX_STALL_RETRIES) {
             stallRetries++
             log.warn(requestSeq, video.id, "stalled", "client=${currentMedia?.clientName} attempt=$stallRetries")
-            val at = engine.player.currentPosition.takeIf { it > 1_000 }
+            val at = effectivePositionMs().takeIf { it > 1_000 } ?: mutable.value.positionMs.takeIf { it > 1_000 }
             load(video, at, keepSelection = true, reason = "stall")
         } else {
             fail(requestSeq, video, if (isOnline()) PlaybackFailure.Unavailable else PlaybackFailure.Network, "timeout")
@@ -774,7 +873,7 @@ class PlayerController @Inject constructor(
     private fun startWatchdog(request: Long, video: VideoItem) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
-            delay(START_TIMEOUT_MS)
+            delay(if (stallRetries == 0) FIRST_START_TIMEOUT_MS else START_TIMEOUT_MS)
             if (!startedOk && isCurrent(request, video) && mutable.value.phase.isBusy) recoverStall(video)
         }
     }
@@ -805,7 +904,7 @@ class PlayerController @Inject constructor(
         lastMidSwitchAt = android.os.SystemClock.elapsedRealtime()
         resumePaused = !engine.player.playWhenReady
         recoveredFor = video.id
-        load(video, engine.player.currentPosition.coerceAtLeast(0), keepSelection = true, reason = "rebuffer")
+        load(video, effectivePositionMs(), keepSelection = true, reason = "rebuffer")
     }
 
     private fun isOnline(): Boolean = runCatching {
@@ -834,7 +933,54 @@ class PlayerController @Inject constructor(
         return !media.isLive && System.currentTimeMillis() > expires - EXPIRY_MARGIN_MS
     }
 
-    private fun startPlayback(media: ResolvedMedia, video: VideoItem, resumeMs: Long?) {
+    private data class ChosenPlan(val plan: MediaPlan?, val audioTrack: String?)
+
+    /**
+     * The one place a source is planned, for the current track, the prefetched next one, retries and quality changes
+     * alike.
+     */
+    private fun planFor(media: ResolvedMedia, selectedHeight: Int?, selectedAudioTrack: String?, allowSabr: Boolean): ChosenPlan {
+        val prefs = settings.latest.value
+        val cap = defaultCap()
+        val audioChoice = selectedAudioTrack ?: MediaPlanner.audioTrackFor(media, prefs.appLanguage())
+        fun plan(audioOnly: Boolean) = MediaPlanner.planForSession(media, audioOnly = audioOnly, maxHeight = selectedHeight ?: cap.maxHeight,
+            preferredAudioTrack = audioChoice, allowWebm = !avoidWebm, maxFps = if (selectedHeight != null) null else cap.maxFps,
+            audioQuality = prefs.audioQuality, decodable = CodecSupport::canDecode, allowSabr = allowSabr).plan
+        // Audio only fetches a single sound stream (including audio-only SABR); a video without one plays its usual source with the picture switched off.
+        val listen = listensOnly(media)
+        return ChosenPlan((if (listen) plan(true) else null) ?: plan(false), audioChoice)
+    }
+
+    private fun listensOnly(media: ResolvedMedia): Boolean = settings.latest.value.listenOnly && !media.isLive
+
+    /** Turns audio only on or off, for what plays now and from now on. */
+    fun setListenOnly(enabled: Boolean) {
+        scope.launch { settings.update { it.copy(listenOnly = enabled) } }
+    }
+
+    /** Rebuilds the current source for a new plan at the same position and play/pause, or re-resolves when the URLs aged out. */
+    private fun replanCurrent(why: String) {
+        invalidateNext()
+        val video = mutable.value.current ?: return
+        // Still resolving: the plan is made with the new choice when the media lands.
+        val media = currentMedia ?: return
+        val position = effectivePositionMs()
+        resumePaused = !engine.player.playWhenReady
+        if (mediaExpired()) {
+            load(video, position, keepSelection = true, reason = why)
+            return
+        }
+        log.step(requestSeq, video.id, why, "at=${position / 1000}s")
+        engine.beginTransition(25_000L, video, !resumePaused)
+        startPlayback(media, video, position, applyResumeTailReset = false)
+    }
+
+    private fun startPlayback(
+        media: ResolvedMedia,
+        video: VideoItem,
+        resumeMs: Long?,
+        applyResumeTailReset: Boolean = true,
+    ) {
         currentMedia = media
 
         mutable.update { state ->
@@ -845,12 +991,9 @@ class PlayerController @Inject constructor(
             ))
         }
         val s = mutable.value
-        val cap = defaultCap()
-        val effectiveCap = s.selectedHeight ?: cap.maxHeight
-        val effectiveFps = if (s.selectedHeight != null) null else cap.maxFps
-        val prefs = settings.latest.value
-        val audioChoice = s.selectedAudioTrack ?: MediaPlanner.audioTrackFor(media, prefs.appLanguage())
-        val plan = MediaPlanner.plan(media, effectiveCap, audioChoice, allowWebm = !avoidWebm, maxFps = effectiveFps, audioQuality = prefs.audioQuality, decodable = CodecSupport::canDecode, allowSabr = true)
+        val chosen = planFor(media, s.selectedHeight, s.selectedAudioTrack, allowSabr = true)
+        val plan = chosen.plan
+        val audioChoice = chosen.audioTrack
         if (plan == null) {
             fail(
                 requestSeq,
@@ -862,35 +1005,46 @@ class PlayerController @Inject constructor(
         }
         currentPlan = plan
         if (plan.kind != PlanKind.Sabr) builder.releaseSabr()
-        val knownMs0 = (media.durationSeconds ?: 0L) * 1000
-        val sabrStartMs = (resumeMs ?: 0L).takeIf { knownMs0 <= 0 || it < knownMs0 - ResumePolicy.TAIL_MS } ?: 0L
-        val source = builder.build(plan, media, video, sabrStartMs)
+        val knownMs = plan.sabr?.durationMs?.takeIf { it > 0L } ?: ((media.durationSeconds ?: 0L) * 1000L)
+        val rawStart = (resumeMs ?: 0L).coerceAtLeast(0L)
+        val startMs = if (applyResumeTailReset && knownMs > 0L && rawStart >= knownMs - ResumePolicy.TAIL_MS) {
+            0L
+        } else if (knownMs > 1_000L) {
+            rawStart.coerceAtMost(knownMs - 1_000L)
+        } else {
+            rawStart
+        }
+        val source = builder.build(plan, media, video, startMs)
         val player = engine.player
-        
-        val knownMs = (media.durationSeconds ?: 0L) * 1000
-        val startMs = (resumeMs ?: 0L).takeIf { knownMs <= 0 || it < knownMs - ResumePolicy.TAIL_MS } ?: 0L
+        val isAudioOnlyPlan = plan.kind == PlanKind.AudioOnly || plan.sabr?.audioOnly == true
         // A SABR session starts the stream at the resume point itself, so the player begins at the start of what it is given.
         player.setMediaSource(source, if (plan.kind == PlanKind.Sabr) 0L else startMs)
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isAudioOnlyPlan || listensOnly(media))
             .build()
         player.prepare()
         player.playWhenReady = !resumePaused
 
-        log.step(requestSeq, video.id, "preparing", "plan=${plan.kind} height=${plan.height} at=${startMs / 1000}s")
+        log.step(requestSeq, video.id, "preparing", "plan=${plan.kind} height=${plan.height} audioOnly=$isAudioOnlyPlan at=${startMs / 1000}s")
         if (!startedOk) startWatchdog(requestSeq, video)
         mutable.update {
             it.copy(
                 phase = if (it.phase == PlayerPhase.Resolving) PlayerPhase.Preparing else it.phase,
+                positionMs = if (plan.kind == PlanKind.Sabr) startMs else it.positionMs,
+                durationMs = knownMs.takeIf { d -> d > 0L } ?: it.durationMs,
                 qualities = MediaPlanner.availableHeights(media),
                 activeHeight = plan.height,
                 audioTracks = MediaPlanner.audioTracks(media),
                 selectedAudioTrack = audioChoice,
+                audioOnly = isAudioOnlyPlan,
                 isLive = media.isLive,
                 clientName = media.clientName,
                 publishedAt = media.publishedAt,
+                storyboard = media.storyboard ?: it.storyboard,
             )
         }
+        if (plan.kind == PlanKind.Sabr) engine.refreshSession()
         offerCaptions(media, video)
     }
 
@@ -904,6 +1058,16 @@ class PlayerController @Inject constructor(
 
     private fun translatedName(code: String): String = context.getString(R.string.player_caption_translated, languageName(code))
 
+    /** Translates subtitle passages with AI (set by the app once Gemini is available); null turns AI subtitles off. */
+    var captionAi: (suspend (List<String>, String, List<Pair<String, String>>, List<String>) -> List<String>)? = null
+
+    /** Whether Gemini can translate subtitles now (a key is saved); without one, YouTube's own translation is used. */
+    var captionAiReady: () -> Boolean = { true }
+    private var aiCaptionJob: Job? = null
+    private val aiCaptionCache = object : LinkedHashMap<String, Array<String?>>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Array<String?>>?): Boolean = size > 6
+    }
+
     private fun offerCaptions(media: ResolvedMedia, video: VideoItem) {
         val choices = CaptionPicker.choices(media.captions, media.captionTranslations, captionLanguage(), ::translatedName)
         mutable.update { s ->
@@ -913,11 +1077,27 @@ class PlayerController @Inject constructor(
         if (captionsChosenFor == video.id) return
         captionsChosenFor = video.id
         if (!settings.latest.value.subtitlesEnabled || choices.isEmpty() || media.isLive) return
-        CaptionPicker.pick(choices, captionLanguage())?.let { applyCaption(it, userInitiated = false) }
+        val wanted = captionLanguage()
+        val picked = CaptionPicker.pick(choices, wanted) ?: return
+        // A track in another language that AI will not translate gives way to YouTube's own translation into the viewer's.
+        val chosen = if (aiTranslates(picked) || CaptionPicker.sameLanguage(picked.languageCode, wanted)) picked
+            else choices.firstOrNull { it.isTranslation && CaptionPicker.sameLanguage(it.languageCode, wanted) } ?: picked
+        applyCaption(chosen, userInitiated = false)
     }
+
+    /** AI translates [track] as it plays: it is in another language than the viewer's, and is not YouTube's own translation. */
+    private fun aiTranslates(track: CaptionTrack): Boolean {
+        val prefs = settings.latest.value
+        return prefs.aiEnabled && prefs.captionAi && captionAi != null && captionAiReady() && !track.isTranslation &&
+            CaptionPicker.sameLanguage(track.languageCode, captionLanguage()).not()
+    }
+
+    /** Whether the subtitles on screen are being translated by AI, for the player to say so. */
+    fun captionsTranslatedByAi(): Boolean = mutable.value.captions.firstOrNull { it.id == mutable.value.selectedCaption }?.let(::aiTranslates) == true
 
     private fun applyCaption(track: CaptionTrack?, userInitiated: Boolean) {
         captionJob?.cancel()
+        aiCaptionJob?.cancel()
         mutable.update { it.copy(selectedCaption = track?.id, captionLoading = false) }
         if (track == null) {
             mutableCues.value = emptyList()
@@ -926,7 +1106,7 @@ class PlayerController @Inject constructor(
         val videoId = mutable.value.current?.id ?: return
         val cached = captionCache["$videoId|${track.id}"]
         if (cached != null) {
-            mutableCues.value = cached
+            showCues(videoId, track, cached, userInitiated)
             return
         }
         mutableCues.value = emptyList()
@@ -934,6 +1114,11 @@ class PlayerController @Inject constructor(
         captionJob = scope.launch {
             var cues = fetchCaption(track, currentMedia?.userAgent)
             if (cues.isEmpty()) {
+                // The alternate ladder runs whole player requests, a deciphering TV client among them; on a slow link
+                // that competes with the stream still starting, so it waits until the video plays.
+                kotlinx.coroutines.withTimeoutOrNull(START_TIMEOUT_MS) {
+                    mutable.first { it.current?.id != videoId || !it.phase.isBusy }
+                }
                 val alternate = runCatching {
                     resolver.alternateCaptions(videoId, settings.latest.value.contentLocale(), currentMedia?.clientName.orEmpty())
                 }.getOrNull()
@@ -951,8 +1136,92 @@ class PlayerController @Inject constructor(
                 return@launch
             }
             captionCache["$videoId|${track.id}"] = cues
-            mutableCues.value = cues
             mutable.update { it.copy(captionLoading = false) }
+            showCues(videoId, track, cues, userInitiated)
+        }
+    }
+
+    /** Puts [cues] on screen; when AI translates this track, the translation takes each passage's place as it comes in. */
+    private fun showCues(videoId: String, track: CaptionTrack, cues: List<CaptionCue>, userInitiated: Boolean) {
+        aiCaptionJob?.cancel()
+        if (!aiTranslates(track)) {
+            mutableCues.value = cues
+            return
+        }
+        val key = "$videoId|${track.id}|${captionLanguage()}"
+        val done = aiCaptionCache.getOrPut(key) { arrayOfNulls(cues.size) }.takeIf { it.size == cues.size } ?: arrayOfNulls<String>(cues.size).also { aiCaptionCache[key] = it }
+        fun publish() {
+            val bilingual = settings.latest.value.captionBilingual
+            mutableCues.value = cues.mapIndexed { i, c ->
+                val translated = done[i]
+                if (translated != null) {
+                    val original = c.text.replace('\n', ' ').trim()
+                    val showOriginal = bilingual && original.isNotBlank() && !original.equals(translated.trim(), ignoreCase = true)
+                    c.copy(text = translated, secondaryText = if (showOriginal) original else null)
+                } else {
+                    c
+                }
+            }
+        }
+        publish()
+        aiCaptionJob = scope.launch { translateLive(videoId, track, cues, done, ::publish, userInitiated) }
+    }
+
+    /**
+     * Real-time AI subtitles: starts with a small urgent batch at the playhead for instant display, then scales up
+     * to large context-bridged batches (carrying prior translations and upcoming lines across boundaries) for high
+     * accuracy, seamless continuity and minimal API calls. Seeking to an untranslated section snaps back to an urgent batch.
+     */
+    private suspend fun translateLive(videoId: String, track: CaptionTrack, cues: List<CaptionCue>, done: Array<String?>, publish: () -> Unit, userInitiated: Boolean) {
+        val translate = captionAi ?: return
+        val target = captionLanguage()
+        var failures = 0
+        var maxBatch = AI_CAPTION_BATCH
+        while (true) {
+            if (mutable.value.current?.id != videoId || mutable.value.selectedCaption != track.id) return
+            val position = effectivePositionMs()
+            val here = cues.indexOfFirst { it.endMs >= position }.let { if (it < 0) cues.size else it }
+            // Start a passage back so the one on screen is never left out, then the first one not yet translated.
+            val from = ((maxOf(0, here - 1) until cues.size).firstOrNull { done[it] == null } ?: cues.indices.firstOrNull { done[it] == null }) ?: break
+            val urgent = here < cues.size && done[here] == null && from <= here
+            val batch = if (urgent) minOf(AI_CAPTION_INITIAL_BATCH, maxBatch) else maxBatch
+            var until = from
+            while (until < cues.size && until - from < batch && done[until] == null) until++
+            val range = from until until
+            val lines = range.map { cues[it].text.replace('\n', ' ') }
+            val priorContext = (maxOf(0, from - AI_CAPTION_PRIOR_CONTEXT) until from).map { idx ->
+                cues[idx].text.replace('\n', ' ') to done[idx].orEmpty()
+            }
+            val nextContext = (until until minOf(cues.size, until + AI_CAPTION_NEXT_CONTEXT)).map { idx ->
+                cues[idx].text.replace('\n', ' ')
+            }
+            var failure: vibe.tube.data.ai.SummaryFailure? = null
+            val result = try {
+                translate(lines, target, priorContext, nextContext)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure = (e as? vibe.tube.data.ai.SummaryException)?.failure ?: vibe.tube.data.ai.SummaryFailure.Network
+                log.warn(requestSeq, videoId, "caption-ai", "from=$from size=${range.count()} failed=$failure")
+                null
+            }
+            if (result == null) {
+                // No key or AI switched off: nothing a retry fixes. Too many requests: wait for the quota to come back.
+                // A reply that lost count of the passages: ask again with fewer at a time.
+                val hopeless = failure == vibe.tube.data.ai.SummaryFailure.Key || failure == vibe.tube.data.ai.SummaryFailure.Disabled
+                if (hopeless || ++failures >= 5) {
+                    if (userInitiated || done.all { it == null } || hopeless) events.post(R.string.player_caption_ai_failed)
+                    return
+                }
+                if (failure == vibe.tube.data.ai.SummaryFailure.Empty) maxBatch = maxOf(8, batch / 2)
+                delay(if (failure == vibe.tube.data.ai.SummaryFailure.Quota) 15_000L else 2_000L * failures)
+                continue
+            }
+            failures = 0
+            maxBatch = minOf(AI_CAPTION_BATCH, maxBatch + 24)
+            range.forEachIndexed { i, idx -> done[idx] = result[i].ifBlank { cues[idx].text } }
+            if (mutable.value.current?.id != videoId || mutable.value.selectedCaption != track.id) return
+            publish()
         }
     }
 
@@ -965,33 +1234,53 @@ class PlayerController @Inject constructor(
             emptyList()
         }
 
+    private fun fallbackFromSabr(video: VideoItem, position: Long, reason: String) {
+        failedClients += StreamResolver.SABR_CLIENT
+        builder.releaseSabr()
+        val media = currentMedia
+        if (media != null && media.clientName != StreamResolver.SABR_CLIENT && !mediaExpired()) {
+            val directMedia = media.copy(sabr = null)
+            val fallbackPlan = planFor(directMedia, mutable.value.selectedHeight, mutable.value.selectedAudioTrack, allowSabr = false).plan
+            if (fallbackPlan != null && shouldAcceptDirectSabrFallback(directMedia, fallbackPlan, mutable.value.selectedHeight)) {
+                recoveries++
+                log.step(requestSeq, video.id, "sabr-direct-fallback", "reason=$reason client=${media.clientName} height=${fallbackPlan.height}")
+                engine.beginTransition(START_TIMEOUT_MS + TRANSITION_MARGIN_MS, video, !resumePaused)
+                startPlayback(directMedia, video, position)
+                return
+            }
+            failedClients += media.clientName
+        }
+        recover(video, position, reason)
+    }
+
     private fun handlePlayerError(error: PlaybackException) {
         val video = mutable.value.current ?: return
         val cause = error.cause
         val code = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
         log.warn(requestSeq, video.id, "player-error", "code=${error.errorCodeName} http=${code ?: "-"} client=${currentMedia?.clientName}")
-        val position = engine.player.currentPosition.coerceAtLeast(0)
+        val position = effectivePositionMs()
         if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
             engine.player.seekToDefaultPosition()
             engine.player.prepare()
             return
         }
-        // Whatever a SABR source fails with, the session is the suspect: leave it and resolve again without it.
+        // Whatever a SABR source fails with, the session is the suspect: leave it and fall back immediately.
         if (currentPlan?.kind == PlanKind.Sabr && recoveries < MAX_RECOVERIES) {
-            failedClients += StreamResolver.SABR_CLIENT
-            builder.releaseSabr()
-            recover(video, position, "sabr-error")
+            fallbackFromSabr(video, position, "sabr-error")
             return
         }
         val badStatus = code == 403 || code == 410 || code == 404
         if (code == 403 || code == 410) {
-            // A refusal on a URL whose deadline has not passed is a verdict on the client, not on the
-            // URL: remember it so the next video does not start from the same refused client.
-            val refusedUrl = (cause as? HttpDataSource.InvalidResponseCodeException)?.dataSpec?.uri?.toString()
-            val kind = resolver.gates.reportDenied(refusedUrl)
-            if (kind == vibe.tube.youtube.player.StreamDenialKind.TokenRejected) resolver.reportTokenRejected()
-            if (kind == vibe.tube.youtube.player.StreamDenialKind.AttestationGated || kind == vibe.tube.youtube.player.StreamDenialKind.TokenRejected) {
-                log.warn(requestSeq, video.id, "client-gated", "kind=$kind client=${StreamDenialClassifier.clientOf(refusedUrl) ?: currentMedia?.clientName}")
+            val inPrerollWindow = code == 403 && (currentMedia?.prerollDeadlineMs ?: 0L) > System.currentTimeMillis()
+            if (!inPrerollWindow) {
+                // A refusal on a URL whose deadline has not passed is a verdict on the client, not on the
+                // URL: remember it so the next video does not start from the same refused client.
+                val refusedUrl = (cause as? HttpDataSource.InvalidResponseCodeException)?.dataSpec?.uri?.toString()
+                val kind = resolver.gates.reportDenied(refusedUrl)
+                if (kind == vibe.tube.youtube.player.StreamDenialKind.TokenRejected) resolver.reportTokenRejected()
+                if (kind == vibe.tube.youtube.player.StreamDenialKind.AttestationGated || kind == vibe.tube.youtube.player.StreamDenialKind.TokenRejected) {
+                    log.warn(requestSeq, video.id, "client-gated", "kind=$kind client=${StreamDenialClassifier.clientOf(refusedUrl) ?: currentMedia?.clientName}")
+                }
             }
         }
         val decoder = error.errorCode in listOf(
@@ -1048,9 +1337,14 @@ class PlayerController @Inject constructor(
             return
         }
         if (s.repeatMode == RepeatMode.One || (s.repeatMode == RepeatMode.All && s.queue.size <= 1)) {
-            engine.beginTransition(START_TIMEOUT_MS + TRANSITION_MARGIN_MS, s.current, engine.player.playWhenReady)
-            engine.player.seekTo(s.loopStartMs ?: 0L)
-            engine.player.play()
+            val target = s.loopStartMs ?: 0L
+            engine.beginTransition(START_TIMEOUT_MS + TRANSITION_MARGIN_MS, s.current, true)
+            if (currentPlan?.kind == PlanKind.Sabr) {
+                seekTo(target, forcePlay = true)
+            } else {
+                engine.player.seekTo(target)
+                engine.player.play()
+            }
             return
         }
         if (s.repeatMode == RepeatMode.All && !s.hasNext && s.queue.isNotEmpty()) {
@@ -1093,8 +1387,8 @@ class PlayerController @Inject constructor(
         invalidateNext()
         mutable.update { it.copy(loopStartMs = startMs, loopEndMs = if (startMs == null) null else endMs) }
         if (startMs != null && endMs != null) {
-            val pos = engine.player.currentPosition
-            if (pos < startMs || pos >= endMs) engine.player.seekTo(startMs)
+            val pos = effectivePositionMs()
+            if (pos < startMs || pos >= endMs) seekTo(startMs)
         }
     }
 
@@ -1139,12 +1433,18 @@ class PlayerController @Inject constructor(
         when {
             
             s.phase == PlayerPhase.Error -> retry()
-            s.phase == PlayerPhase.Ended -> { p.seekTo(0); p.play() }
+            s.phase == PlayerPhase.Ended -> {
+                if (s.current != null && mediaExpired()) {
+                    load(s.current, 0L, keepSelection = true, reason = "replay_expired")
+                } else {
+                    seekTo(0L, forcePlay = true)
+                }
+            }
             p.isPlaying -> p.pause()
             
             s.current != null && s.phase == PlayerPhase.Ready && mediaExpired() -> {
                 log.step(requestSeq, s.current.id, "refresh", "links expired while paused")
-                load(s.current, p.currentPosition.coerceAtLeast(0), keepSelection = true, reason = "expired")
+                load(s.current, effectivePositionMs(), keepSelection = true, reason = "expired")
             }
             s.current != null && p.mediaItemCount == 0 && !s.phase.isBusy -> retry()
             else -> {
@@ -1166,39 +1466,52 @@ class PlayerController @Inject constructor(
         }
     }
 
-    fun seekTo(positionMs: Long) {
+    fun seekTo(positionMs: Long, forcePlay: Boolean = false) {
         if (mutable.value.staged) {
             startStaged(expand = false, startPositionMs = positionMs)
             return
         }
-        if (!sabrSeek(positionMs)) engine.player.seekTo(positionMs)
-        mutable.update { it.copy(positionMs = positionMs) }
-        if (!engine.player.isPlaying) persistProgress()
+        val duration = durationOf()
+        val clamped = if (duration > 0L) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
+        if (!sabrSeek(clamped, forcePlay)) {
+            engine.player.seekTo(clamped)
+            if (forcePlay) engine.player.play()
+            mutable.update { it.copy(positionMs = clamped) }
+        }
+        if (!engine.player.isPlaying && !forcePlay) persistProgress()
     }
 
     /**
      * A SABR session streams from one point forward, so a seek opens a new session there instead of moving the player.
      * Returns false when the current source is not SABR.
      */
-    private fun sabrSeek(positionMs: Long): Boolean {
+    private fun sabrSeek(positionMs: Long, forcePlay: Boolean = false): Boolean {
         val plan = currentPlan?.takeIf { it.kind == PlanKind.Sabr && builder.sabr != null } ?: return false
         val media = currentMedia ?: return false
         val video = mutable.value.current ?: return false
-        val shouldPlay = engine.player.playWhenReady
+        val shouldPlay = forcePlay || engine.player.playWhenReady
         val duration = durationOf()
-        val target = if (duration > 0) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
+        val maxSeek = if (duration > 1_000L) duration - 1_000L else duration
+        val target = if (maxSeek > 0L) positionMs.coerceIn(0L, maxSeek) else positionMs.coerceAtLeast(0L)
+        if (mediaExpired()) {
+            resumePaused = !shouldPlay
+            load(video, target, keepSelection = true, reason = "sabr_seek_expired")
+            return true
+        }
+        rebufferJob?.cancel()
         val source = builder.build(plan, media, video, target)
         val player = engine.player
         player.setMediaSource(source, 0L)
         player.prepare()
         player.playWhenReady = shouldPlay
+        mutable.update { it.copy(phase = PlayerPhase.Buffering, positionMs = target, bufferedMs = target) }
+        engine.refreshSession()
         log.step(requestSeq, video.id, "sabr_seek", "at=${target / 1000}s")
         return true
     }
 
     fun seekBy(deltaMs: Long): Long {
-        val p = engine.player
-        val from = p.currentPosition.coerceAtLeast(0)
+        val from = effectivePositionMs()
         val limit = durationOf().takeIf { it > 0 } ?: Long.MAX_VALUE
         val target = (from + deltaMs).coerceIn(0, limit)
         seekTo(target)
@@ -1249,6 +1562,26 @@ class PlayerController @Inject constructor(
         if (on) saveTuning() else tuningPrefs.edit().putBoolean("remember", false).apply()
     }
 
+    private fun resetTuning() {
+        val p = engine.player
+        if (p.playbackParameters != PlaybackParameters.DEFAULT) p.playbackParameters = PlaybackParameters.DEFAULT
+        mutable.update { it.copy(speed = 1f, pitch = 1f) }
+    }
+
+    /**
+     * An empty state that still tells the truth about what lives on the player itself (speed, pitch, effects), so the
+     * options sheet never shows "Normal" while the player keeps another speed.
+     */
+    private fun freshState(): PlayerUiState {
+        val s = mutable.value
+        return PlayerUiState(
+            ambientFullscreen = settings.latest.value.ambientFullscreen,
+            speed = s.speed, pitch = s.pitch, tuningRemembered = s.tuningRemembered, linkPitch = s.linkPitch,
+            eqPreset = s.eqPreset, bassBoost = s.bassBoost, loudnessMb = s.loudnessMb,
+            skipSilence = s.skipSilence, effectsAvailable = s.effectsAvailable,
+        )
+    }
+
     private fun saveTuning() {
         val params = engine.player.playbackParameters
         tuningPrefs.edit().putBoolean("remember", true).putFloat("speed", params.speed).putFloat("pitch", params.pitch).putBoolean("link", mutable.value.linkPitch).apply()
@@ -1257,17 +1590,27 @@ class PlayerController @Inject constructor(
     fun selectQuality(height: Int?) {
         val media = currentMedia ?: return
         val video = mutable.value.current ?: return
-        val position = engine.player.currentPosition
+        val position = effectivePositionMs()
         mutable.update { it.copy(selectedHeight = height) }
-        startPlayback(media, video, position)
+        if (mediaExpired()) {
+            resumePaused = !engine.player.playWhenReady
+            load(video, position, keepSelection = true, reason = "quality")
+            return
+        }
+        startPlayback(media, video, position, applyResumeTailReset = false)
     }
 
     fun selectAudioTrack(id: String) {
         val media = currentMedia ?: return
         val video = mutable.value.current ?: return
-        val position = engine.player.currentPosition
+        val position = effectivePositionMs()
         mutable.update { it.copy(selectedAudioTrack = id) }
-        startPlayback(media, video, position)
+        if (mediaExpired()) {
+            resumePaused = !engine.player.playWhenReady
+            load(video, position, keepSelection = true, reason = "audio-track")
+            return
+        }
+        startPlayback(media, video, position, applyResumeTailReset = false)
     }
 
     fun selectCaption(id: String?) {
@@ -1300,6 +1643,16 @@ class PlayerController @Inject constructor(
         }
         val track = CaptionPicker.pick(s.captions, captionLanguage())
         if (track == null) events.post(vibe.tube.R.string.player_caption_none) else selectCaption(track.id)
+    }
+
+    /** AI subtitles on or off; the subtitles on screen switch at once. */
+    fun setCaptionAi(enabled: Boolean) {
+        scope.launch { settings.update { it.copy(captionAi = enabled) } }
+    }
+
+    /** Bilingual AI subtitles on or off; shows translated and original text together without extra API calls. */
+    fun setCaptionBilingual(enabled: Boolean) {
+        scope.launch { settings.update { it.copy(captionBilingual = enabled) } }
     }
 
     fun selectTranslatedCaption(language: String) {
@@ -1340,6 +1693,9 @@ class PlayerController @Inject constructor(
     private val playedBackStack = java.util.ArrayDeque<VideoItem>()
     private var returningToPrevious = false
 
+    /** What this session played before the current video, oldest first. */
+    fun recentlyPlayed(): List<VideoItem> = playedBackStack.toList()
+
     private fun rememberPrevious(video: VideoItem) {
         val current = mutable.value.current ?: return
         if (current.id == video.id) return
@@ -1351,7 +1707,7 @@ class PlayerController @Inject constructor(
     override fun previous() {
         val s = mutable.value
         if (s.current == null) return
-        if (engine.player.currentPosition > 15_000L) {
+        if (effectivePositionMs() > 15_000L) {
             seekTo(0)
             return
         }
@@ -1422,6 +1778,7 @@ class PlayerController @Inject constructor(
     fun setInPip(value: Boolean) = mutable.update { it.copy(inPip = value) }
 
     fun dismiss() {
+        dismissedId = mutable.value.current?.id
         vibe.tube.ui.components.PlayerLaunch.clear()
         pendingMix = null
         mutable.value.current?.let { log.step(requestSeq, it.id, "closed") }
@@ -1431,18 +1788,20 @@ class PlayerController @Inject constructor(
         rebufferJob?.cancel()
         queueJob?.cancel()
         tickerJob?.cancel()
-        builder.releaseSabr()
+        preloader.cancelAll()
         persistProgress()
+        builder.releaseSabr()
         resumeStore.clear(scopeKey())
         runCatching {
             engine.player.stop()
             engine.player.clearMediaItems()
         }
         currentMedia = null
+        currentPlan = null
         suggestedNext = null
         invalidateNext(removeSource = false)
         engine.endTransition()
-        mutable.value = PlayerUiState(ambientFullscreen = settings.latest.value.ambientFullscreen)
+        mutable.value = freshState()
         runCatching { context.stopService(Intent(context, PlaybackService::class.java)) }
     }
 
@@ -1479,17 +1838,40 @@ class PlayerController @Inject constructor(
             viewCountText = null,
             publishedText = null,
         )
-        mutable.value = PlayerUiState(
-            ambientFullscreen = settings.latest.value.ambientFullscreen,            visible = true,
+        stage(video, record.positionMs, record.durationMs)
+    }
+
+    /** Shows [video] in the mini player, ready to continue from [positionMs] without loading anything yet. */
+    private fun stage(video: VideoItem, positionMs: Long, durationMs: Long) {
+        mutable.value = freshState().copy(
+            visible = true,
             expanded = false,
             current = video,
             queue = listOf(video),
             queueIndex = 0,
             phase = PlayerPhase.Idle,
-            positionMs = record.positionMs,
-            durationMs = record.durationMs,
+            positionMs = positionMs,
+            durationMs = durationMs,
             staged = true,
         )
+    }
+
+    /** The video whose mini player was closed: the account's history does not bring that one back. */
+    private var dismissedId: String? = null
+
+    /**
+     * Signed in, the video to continue is the one the account watched most recently, wherever it was watched: each time
+     * its history is read it takes the mini player, unless something is playing or that video's mini player was closed.
+     */
+    private fun stageFromAccount(list: List<VideoItem>) {
+        val first = list.firstOrNull() ?: return
+        val s = mutable.value
+        if (first.id == dismissedId || (s.visible && !s.staged)) return
+        val position = (first.resumeSeconds ?: return) * 1000L
+        val duration = first.durationSeconds?.let { it * 1000L } ?: return
+        if (!ResumePolicy.isWorthResuming(position, duration)) return
+        if (s.staged && s.current?.id == first.id && kotlin.math.abs(s.positionMs - position) < 2_000) return
+        stage(first, position, duration)
     }
 
     init {
@@ -1500,10 +1882,18 @@ class PlayerController @Inject constructor(
                     coldStart = false
                     restoreResume()
                 } else {
+                    preloader.cancelAll()
+                    preloader.clearHistory()
                     invalidateNext()
-                    if (mutable.value.staged) mutable.value = PlayerUiState(ambientFullscreen = settings.latest.value.ambientFullscreen)
+                    if (mutable.value.staged) mutable.value = freshState()
                 }
             }
+        }
+        scope.launch {
+            // Every read of the account's history (launch, coming back to the app) puts its newest video up.
+            kotlinx.coroutines.flow.combine(youtubeResume.loaded, youtubeResume.unfinished) { loaded, list -> if (loaded) list.firstOrNull() else null }
+                .distinctUntilChanged { a, b -> a?.id == b?.id && a?.resumeSeconds == b?.resumeSeconds }
+                .collect { if (it != null) stageFromAccount(youtubeResume.unfinished.value) }
         }
     }
 
@@ -1512,21 +1902,26 @@ class PlayerController @Inject constructor(
         tickerJob = scope.launch {
             while (isActive) {
                 val p = engine.player
+                val pos = effectivePositionMs()
+                val dur = durationOf()
+                val buf = (p.bufferedPosition.coerceAtLeast(0L) + sabrOffsetMs()).let { b ->
+                    if (dur > 0L) b.coerceIn(0L, dur) else b
+                }
                 mutable.update {
                     it.copy(
-                        positionMs = p.currentPosition.coerceAtLeast(0),
-                        bufferedMs = p.bufferedPosition.coerceAtLeast(0),
-                        durationMs = durationOf().takeIf { d -> d > 0 } ?: it.durationMs,
+                        positionMs = pos,
+                        bufferedMs = buf,
+                        durationMs = dur.takeIf { d -> d > 0 } ?: it.durationMs,
                     )
                 }
                 val now = System.currentTimeMillis()
                 if (now - lastPersist > PERSIST_INTERVAL_MS) persistProgress()
-                builder.sabr?.updatePlayhead(p.currentPosition.coerceAtLeast(0))
-                maybePrefetchNext(p.duration - p.currentPosition)
+                builder.sabr?.updatePlayhead(pos)
+                maybePrefetchNext(if (dur > 0L) dur - pos else p.duration - p.currentPosition)
                 val loop = mutable.value
                 val end = loop.loopEndMs
-                if (end != null && p.currentPosition >= end) seekTo(loop.loopStartMs ?: 0L)
-                val wait = if (end != null) (end - p.currentPosition).coerceIn(40L, TICK_MS) else TICK_MS
+                if (end != null && pos >= end) seekTo(loop.loopStartMs ?: 0L)
+                val wait = if (end != null) (end - pos).coerceIn(40L, TICK_MS) else TICK_MS
                 delay(wait)
                 if (!p.isPlaying && mutable.value.phase != PlayerPhase.Buffering) break
             }
@@ -1537,14 +1932,19 @@ class PlayerController @Inject constructor(
         val s = mutable.value
         val video = s.current ?: return
         if (s.staged) return
-        if (!settings.latest.value.recordsLocalHistory) return
         val p = engine.player
 
         if (p.currentMediaItem?.mediaId != video.id) return
-        val position = if (completed) durationOf() else p.currentPosition
+        val position = if (completed) durationOf() else effectivePositionMs()
         val duration = durationOf()
         if (duration <= 0 || s.isLive) return
         lastPersist = System.currentTimeMillis()
+        // The account's resume point is YouTube's own history, kept whatever the device's history setting is.
+        if (!video.isShort) {
+            youtubeResume.record(video, position, duration)
+            watchHistory.progress(video.id, position, duration, playing = p.isPlaying, final = completed)
+        }
+        if (!settings.latest.value.recordsLocalHistory) return
         val key = scopeKey()
         updateResume(key, s, video, position, duration, completed, sync)
         scope.launch {
@@ -1578,15 +1978,22 @@ class PlayerController @Inject constructor(
 
     companion object {
         private const val TICK_MS = 500L
+        private const val PRELOAD_RESOLVE_TIMEOUT_MS = 8_000L
                                                                                                            
         private const val RESOLVE_TIMEOUT_MS = 45_000L
                                                                                                                     
         private const val TRANSITION_MARGIN_MS = 10_000L
                                                                                                                     
         private const val PREFETCH_BEFORE_END_MS = 60_000L
+        private const val AI_CAPTION_INITIAL_BATCH = 16
+        private const val AI_CAPTION_BATCH = 120
+        private const val AI_CAPTION_PRIOR_CONTEXT = 6
+        private const val AI_CAPTION_NEXT_CONTEXT = 4
         private const val PREFETCH_TTL_MS = 10 * 60_000L
                                                        
         private const val START_TIMEOUT_MS = 15_000L
+        /** The first start retries the same client on fresh connections, so it gives up on a hung one sooner. */
+        private const val FIRST_START_TIMEOUT_MS = 8_000L
         private const val MAX_RECOVERIES = 5
         private const val EXPIRY_MARGIN_MS = 60_000L
                                                                                                                    
@@ -1595,7 +2002,7 @@ class PlayerController @Inject constructor(
             PlaybackFailure.RegionBlocked, PlaybackFailure.DrmUnsupported, PlaybackFailure.AgeRestricted,
             PlaybackFailure.LoginRequired, PlaybackFailure.BotCheck,
         )
-        private const val MAX_STALL_RETRIES = 2
+        private const val MAX_STALL_RETRIES = 3
         private val HEADPHONE_TYPES = setOf(
             android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
             android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
@@ -1612,3 +2019,12 @@ class PlayerController @Inject constructor(
         private const val MIN_SWITCH_GAP_MS = 45_000L
     }
 }
+
+internal fun shouldAcceptDirectSabrFallback(
+    media: ResolvedMedia,
+    fallbackPlan: MediaPlan,
+    selectedHeight: Int?,
+): Boolean = media.isLive ||
+    fallbackPlan.kind == PlanKind.AudioOnly ||
+    (selectedHeight != null && selectedHeight < StreamResolver.UPGRADE_FLOOR) ||
+    (fallbackPlan.height ?: 0) >= StreamResolver.UPGRADE_FLOOR

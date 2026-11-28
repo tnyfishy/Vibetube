@@ -104,7 +104,13 @@ class GuestRecommendations(
     }
 
     private suspend fun quietly(block: suspend () -> List<FeedItem>): List<FeedItem> = try {
-        block()
+        val result = kotlinx.coroutines.withTimeoutOrNull(LANE_TIMEOUT_MS) { block() }
+        if (result == null) {
+            android.util.Log.w("GuestFeed", "lane timed out")
+            emptyList()
+        } else {
+            result
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -112,10 +118,13 @@ class GuestRecommendations(
         emptyList()
     }
 
-    private companion object {
-        const val TOKEN_PREFIX = "guest:"
-        const val SEEDS_PER_PAGE = 4
-        const val QUERIES_PER_PAGE = 2
+    companion object {
+        fun owns(continuation: String): Boolean = continuation.startsWith(TOKEN_PREFIX)
+
+        private const val TOKEN_PREFIX = "guest:"
+        const val SEEDS_PER_PAGE = 2
+        const val QUERIES_PER_PAGE = 1
+        private const val LANE_TIMEOUT_MS = 4_500L
         const val HISTORY_LIMIT = 100
         const val SEED_HISTORY = 20
         const val QUERY_LIMIT = 8

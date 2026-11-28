@@ -22,6 +22,10 @@ data class StreamFormat(
     val audioChannels: Int? = null,
                                                                                                               
     val isDrc: Boolean = false,
+    val initStart: Long? = null,
+    val initEnd: Long? = null,
+    val indexStart: Long? = null,
+    val indexEnd: Long? = null,
 ) {
     val isVideo: Boolean get() = mimeType.startsWith("video/")
     val isAudio: Boolean get() = mimeType.startsWith("audio/")
@@ -29,6 +33,9 @@ data class StreamFormat(
     val isAvc: Boolean get() = codecs?.startsWith("avc1") == true
     val isAac: Boolean get() = codecs?.startsWith("mp4a") == true
     val isOpus: Boolean get() = codecs?.startsWith("opus") == true
+    /** Only a codec that is lossless by definition counts; AAC or Opus at any bitrate never does. */
+    val isLossless: Boolean get() = codecs?.lowercase()?.let { it.startsWith("flac") || it.startsWith("alac") } == true ||
+        mimeType.contains("flac", ignoreCase = true)
 
     val audioTier: Int get() = when (audioQuality) {
         "AUDIO_QUALITY_HIGH" -> 3
@@ -76,6 +83,11 @@ data class ResolvedMedia(
     val dashUrl: String? = null,
     /** A SABR-capable answer for the same video, kept so the format pair is chosen against the quality cap. */
     val sabr: vibe.tube.player.sabr.integration.SabrOffer? = null,
+    /** Seek-preview frames, when the answering client sent them. */
+    val storyboard: Storyboard? = null,
+    val prerollDeadlineMs: Long = 0L,
+    /** Channel ID reported by `videoDetails.channelId`, used to learn kids/label channels even when opened via deep link. */
+    val channelId: String? = null,
 )
 
 sealed interface ResolveResult {
@@ -83,7 +95,8 @@ sealed interface ResolveResult {
     data class Blocked(val failure: PlaybackFailure, val detail: String?, val clientName: String, val scheduledStartMs: Long? = null) : ResolveResult
 }
 
-enum class PlanKind { Adaptive, Muxed, Hls, Dash, Sabr }
+/** [AudioOnly] carries a single audio-only stream: nothing visual is fetched or decoded. */
+enum class PlanKind { Adaptive, Muxed, Hls, Dash, Sabr, AudioOnly }
 
 data class MediaPlan(
     val kind: PlanKind,

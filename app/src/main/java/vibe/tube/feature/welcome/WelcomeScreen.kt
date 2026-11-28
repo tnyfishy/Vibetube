@@ -4,13 +4,10 @@ package vibe.tube.feature.welcome
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,10 +15,14 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,16 +35,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,35 +59,40 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.graphics.shapes.Morph
+import androidx.graphics.shapes.MutableCubic
 import androidx.graphics.shapes.RoundedPolygon
 import kotlinx.coroutines.launch
 import vibe.tube.R
 import vibe.tube.ui.VIcon
 import vibe.tube.ui.components.VIconImage
 import vibe.tube.ui.components.WordmarkRed
-import vibe.tube.ui.components.pressScale
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.sin
 
 private const val REVEAL_START = -0.25f
 
@@ -88,22 +100,23 @@ private enum class Page { Brand, AdFree, Playback, Background, Offline, Privacy,
 
 private val Pages = Page.entries
 
-/** The morphing hero for a page; null pages (wordmark, setup) shrink it away. tone: 0 primary, 1 secondary, 2 tertiary. */
+/** Single clean morphing hero per page (all radial-symmetric MaterialShapes for silky morphs). Setup shrinks it away. */
 private class HeroSpec(val polygon: RoundedPolygon, val icon: Int, val tone: Int)
 
+private data class FeatureChipSpec(val icon: Int, val labelRes: Int)
+
 private fun heroFor(page: Page): HeroSpec? = when (page) {
-    Page.Brand, Page.Setup -> null
-    Page.AdFree -> HeroSpec(MaterialShapes.Cookie9Sided, VIcon.PlayArrowFilled, 0)
+    Page.Setup -> null
+    Page.Brand -> HeroSpec(MaterialShapes.Cookie9Sided, VIcon.PlayArrowFilled, 3)
+    Page.AdFree -> HeroSpec(MaterialShapes.SoftBurst, VIcon.VerifiedFilled, 0)
     Page.Playback -> HeroSpec(MaterialShapes.Sunny, VIcon.Speed, 2)
     Page.Background -> HeroSpec(MaterialShapes.Clover4Leaf, VIcon.PictureInPicture, 1)
-    Page.Offline -> HeroSpec(MaterialShapes.Arch, VIcon.Download, 0)
-    Page.Privacy -> HeroSpec(MaterialShapes.Gem, VIcon.Shield, 2)
+    Page.Offline -> HeroSpec(MaterialShapes.Cookie6Sided, VIcon.Download, 0)
+    Page.Privacy -> HeroSpec(MaterialShapes.Cookie7Sided, VIcon.Shield, 2)
     Page.Done -> HeroSpec(MaterialShapes.Cookie12Sided, VIcon.Check, 0)
 }
 
-private val HeroArea = 260.dp
-
-private val PageSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 260f)
+private val HeroArea = 252.dp
 
 @Composable
 fun WelcomeScreen(onStart: () -> Unit, buttonModifier: Modifier, enabled: Boolean) {
@@ -111,85 +124,298 @@ fun WelcomeScreen(onStart: () -> Unit, buttonModifier: Modifier, enabled: Boolea
     val pager = rememberPagerState { Pages.size }
     val scope = rememberCoroutineScope()
     val reduced = vibe.tube.ui.theme.LocalReducedMotion.current
-    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val background = MaterialTheme.colorScheme.surface
-    val foreground = if (dark) Color.White else Color.Black
+    val cs = MaterialTheme.colorScheme
+    val background = cs.surface
+    val foreground = cs.onSurface
     val exit = LocalWelcomeExit.current
-    val position: () -> Float = { pager.currentPage + pager.currentPageOffsetFraction }
+    // Stable lambda: read only inside draw/graphicsLayer phases so swiping never recomposes the screen.
+    val position: () -> Float = remember(pager) { { pager.currentPage + pager.currentPageOffsetFraction } }
     val last = Pages.lastIndex
-    val controls = androidx.compose.animation.core.animateFloatAsState(if (ready) 1f else 0f, tween(320), label = "controls")
+    val motion = MaterialTheme.motionScheme
+    val pageSpec = motion.slowSpatialSpec<Float>()
 
     fun goTo(page: Int) {
+        val clamped = page.coerceIn(0, last)
         scope.launch {
-            if (reduced) pager.scrollToPage(page) else pager.animateScrollToPage(page, animationSpec = PageSpring)
+            if (reduced) pager.scrollToPage(clamped) else pager.animateScrollToPage(clamped, animationSpec = pageSpec)
         }
     }
 
-    BackHandler(enabled = enabled && pager.currentPage > 0) { goTo(pager.currentPage - 1) }
+    val canGoBack by remember(pager) { derivedStateOf { pager.currentPage > 0 } }
+    BackHandler(enabled = enabled && canGoBack) { goTo(pager.currentPage - 1) }
 
     Box(Modifier.fillMaxSize().drawBehind { drawRect(background.copy(alpha = 1f - (exit?.invoke() ?: 0f))) }) {
-        // Exit: the page sinks back (scale + fade) while the app grows out of the button.
-        // No blur here: re-blurring a full-screen layer at a new radius every frame is what made the entry stutter.
-        Box(Modifier.fillMaxSize().graphicsLayer {
-            val p = (exit?.invoke() ?: 0f).coerceIn(0f, 1f)
-            val s = 1f - .1f * p
-            scaleX = s; scaleY = s
-            alpha = (1f - p * 1.6f).coerceIn(0f, 1f)
-        }) {
-            WelcomeShapes()
-            // Floaters step aside on the setup page, where content fills the screen.
-            FloatingShapes(position, visibility = { abs(position() - Page.Setup.ordinal).coerceIn(0f, 1f) })
+        Box(
+            Modifier.fillMaxSize().graphicsLayer {
+                val p = (exit?.invoke() ?: 0f).coerceIn(0f, 1f)
+                val s = 1f - .1f * p
+                scaleX = s
+                scaleY = s
+                alpha = (1f - p * 1.6f).coerceIn(0f, 1f)
+            },
+        ) {
+            val nonSetupVisibility: () -> Float = remember(position) { { abs(position() - Page.Setup.ordinal).coerceIn(0f, 1f) } }
+            WelcomeShapes(position = position)
+            FloatingShapes(position, visibility = nonSetupVisibility)
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-                Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp)) {
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = ready && pager.targetPage < last,
-                        modifier = Modifier.align(Alignment.CenterEnd),
-                        enter = fadeIn(tween(220)),
-                        exit = fadeOut(tween(160)),
-                    ) {
-                        TextButton(onClick = { goTo(last) }, enabled = enabled) {
-                            Text(stringResource(R.string.welcome_skip), color = foreground.copy(alpha = .75f), fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
+                WelcomeTopBar(
+                    pager = pager,
+                    position = position,
+                    ready = ready,
+                    enabled = enabled,
+                    last = last,
+                    onSkip = { goTo(last) },
+                )
+
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     HorizontalPager(
                         state = pager,
                         userScrollEnabled = enabled && ready,
+                        beyondViewportPageCount = 1,
                         modifier = Modifier.fillMaxSize(),
                     ) { index ->
-                        val offset: () -> Float = { position() - index }
+                        val offset: () -> Float = remember(position, index) { { position() - index } }
                         when (Pages[index]) {
                             Page.Brand -> BrandIntro(enabled, ready, foreground, offset) { ready = true }
-                            Page.AdFree -> IntroText(R.string.welcome_title_adfree, R.string.welcome_body_adfree, foreground, offset)
-                            Page.Playback -> IntroText(R.string.welcome_title_2, R.string.welcome_body_2, foreground, offset)
-                            Page.Background -> IntroText(R.string.welcome_title_background, R.string.welcome_body_background, foreground, offset)
-                            Page.Offline -> IntroText(R.string.welcome_title_3, R.string.welcome_body_3, foreground, offset)
-                            Page.Privacy -> IntroText(R.string.welcome_title_privacy, R.string.welcome_body_privacy, foreground, offset)
-                            Page.Setup -> SetupChoices(foreground, Modifier.fillMaxSize().parallax(offset, .3f))
-                            Page.Done -> IntroText(R.string.setup_done_title, R.string.setup_done_body, foreground, offset)
+                            Page.AdFree -> IntroText(
+                                tag = R.string.welcome_tag_adfree,
+                                title = R.string.welcome_title_adfree,
+                                body = R.string.welcome_body_adfree,
+                                tone = 0,
+                                chips = listOf(
+                                    FeatureChipSpec(VIcon.PlayArrowFilled, R.string.welcome_chip_instant),
+                                    FeatureChipSpec(VIcon.CheckCircle, R.string.welcome_chip_clean_feed),
+                                ),
+                                color = foreground,
+                                offset = offset,
+                            )
+                            Page.Playback -> IntroText(
+                                tag = R.string.welcome_tag_playback,
+                                title = R.string.welcome_title_2,
+                                body = R.string.welcome_body_2,
+                                tone = 2,
+                                chips = listOf(
+                                    FeatureChipSpec(VIcon.Speed, R.string.welcome_chip_speed_pitch),
+                                    FeatureChipSpec(VIcon.Subtitles, R.string.welcome_chip_ai_subs),
+                                    FeatureChipSpec(VIcon.Bedtime, R.string.welcome_chip_sleep),
+                                ),
+                                color = foreground,
+                                offset = offset,
+                            )
+                            Page.Background -> IntroText(
+                                tag = R.string.welcome_tag_background,
+                                title = R.string.welcome_title_background,
+                                body = R.string.welcome_body_background,
+                                tone = 1,
+                                chips = listOf(
+                                    FeatureChipSpec(VIcon.Headphones, R.string.welcome_chip_bg_audio),
+                                    FeatureChipSpec(VIcon.PictureInPicture, R.string.welcome_chip_pip),
+                                ),
+                                color = foreground,
+                                offset = offset,
+                            )
+                            Page.Offline -> IntroText(
+                                tag = R.string.welcome_tag_offline,
+                                title = R.string.welcome_title_3,
+                                body = R.string.welcome_body_3,
+                                tone = 0,
+                                chips = listOf(
+                                    FeatureChipSpec(VIcon.HighQuality, R.string.welcome_chip_video_dl),
+                                    FeatureChipSpec(VIcon.MusicNote, R.string.welcome_chip_audio_dl),
+                                ),
+                                color = foreground,
+                                offset = offset,
+                            )
+                            Page.Privacy -> IntroText(
+                                tag = R.string.welcome_tag_privacy,
+                                title = R.string.welcome_title_privacy,
+                                body = R.string.welcome_body_privacy,
+                                tone = 2,
+                                chips = listOf(
+                                    FeatureChipSpec(VIcon.VisibilityOff, R.string.welcome_chip_hide_ch),
+                                    FeatureChipSpec(VIcon.History, R.string.welcome_chip_local_hist),
+                                ),
+                                color = foreground,
+                                offset = offset,
+                            )
+                            Page.Setup -> SetupChoices(foreground, Modifier.fillMaxSize().parallax(offset, .28f))
+                            Page.Done -> IntroText(
+                                tag = R.string.welcome_tag_done,
+                                title = R.string.setup_done_title,
+                                body = R.string.setup_done_body,
+                                tone = 0,
+                                chips = emptyList(),
+                                color = foreground,
+                                offset = offset,
+                            )
                         }
                     }
-                    HeroMorph(position, Modifier.align(Alignment.TopCenter).padding(top = 24.dp).size(196.dp))
-                }
-                // Always laid out (only faded in) so the pager never changes height and the wordmark stays put.
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp).height(64.dp).graphicsLayer {
-                        alpha = controls.value
-                        translationY = (1f - controls.value) * 24.dp.toPx()
-                    },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PageDots(Pages.size, position, foreground, Modifier.weight(1f))
-                    NextButton(
-                        isLast = pager.targetPage == last,
+                    HeroMorph(
                         position = position,
-                        enabled = enabled && ready,
-                        modifier = buttonModifier,
-                        onClick = { if (pager.currentPage == last) onStart() else goTo(pager.currentPage + 1) },
+                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp).size(204.dp),
+                    )
+                }
+
+                WelcomeBottomBar(
+                    pager = pager,
+                    position = position,
+                    foreground = foreground,
+                    ready = ready,
+                    enabled = enabled,
+                    last = last,
+                    buttonModifier = buttonModifier,
+                    onGoTo = ::goTo,
+                    onStart = onStart,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeTopBar(
+    pager: PagerState,
+    position: () -> Float,
+    ready: Boolean,
+    enabled: Boolean,
+    last: Int,
+    onSkip: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val motion = MaterialTheme.motionScheme
+    val targetPage by remember(pager) { derivedStateOf { pager.targetPage } }
+    Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp)) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = ready && targetPage > 0,
+            modifier = Modifier.align(Alignment.CenterStart),
+            enter = fadeIn(motion.defaultEffectsSpec()) + scaleIn(motion.fastSpatialSpec(), initialScale = .88f),
+            exit = fadeOut(motion.fastEffectsSpec()) + scaleOut(motion.fastSpatialSpec(), targetScale = .88f),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = cs.surfaceContainerHigh,
+                contentColor = cs.onSurfaceVariant,
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.welcome_step_of, targetPage + 1, Pages.size),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                    )
+                    // Pure draw-phase pill progress track: zero layout thrash during swipes.
+                    val trackColor = cs.outlineVariant.copy(alpha = 0.5f)
+                    val activeColor = cs.primary
+                    Box(
+                        Modifier
+                            .width(42.dp)
+                            .height(5.dp)
+                            .drawBehind {
+                                val r = CornerRadius(size.height / 2f)
+                                drawRoundRect(trackColor, cornerRadius = r)
+                                val frac = ((position() + 1f) / Pages.size).coerceIn(0f, 1f)
+                                drawRoundRect(
+                                    activeColor,
+                                    size = Size(size.width * frac, size.height),
+                                    cornerRadius = r,
+                                )
+                            },
                     )
                 }
             }
+        }
+        androidx.compose.animation.AnimatedVisibility(
+            visible = ready && targetPage < last,
+            modifier = Modifier.align(Alignment.CenterEnd),
+            enter = fadeIn(motion.defaultEffectsSpec()) + scaleIn(motion.fastSpatialSpec(), initialScale = .85f),
+            exit = fadeOut(motion.fastEffectsSpec()) + scaleOut(motion.fastSpatialSpec(), targetScale = .85f),
+        ) {
+            TextButton(
+                onClick = onSkip,
+                enabled = enabled,
+                shapes = ButtonDefaults.shapes(),
+                colors = ButtonDefaults.textButtonColors(contentColor = cs.onSurfaceVariant),
+            ) {
+                Text(
+                    stringResource(R.string.welcome_skip),
+                    style = MaterialTheme.typography.labelLargeEmphasized,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeBottomBar(
+    pager: PagerState,
+    position: () -> Float,
+    foreground: Color,
+    ready: Boolean,
+    enabled: Boolean,
+    last: Int,
+    buttonModifier: Modifier,
+    onGoTo: (Int) -> Unit,
+    onStart: () -> Unit,
+) {
+    val motion = MaterialTheme.motionScheme
+    val controls = androidx.compose.animation.core.animateFloatAsState(if (ready) 1f else 0f, motion.slowEffectsSpec(), label = "controls")
+    val controlsRise = androidx.compose.animation.core.animateFloatAsState(if (ready) 1f else 0f, motion.slowSpatialSpec(), label = "controlsRise")
+    val targetPage by remember(pager) { derivedStateOf { pager.targetPage } }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 18.dp)
+            .height(64.dp)
+            .graphicsLayer {
+                alpha = controls.value
+                translationY = (1f - controlsRise.value) * 24.dp.toPx()
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        PageDots(
+            count = Pages.size,
+            position = position,
+            color = foreground,
+            enabled = enabled && ready,
+            onSelect = onGoTo,
+            modifier = Modifier.weight(1f),
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = ready && targetPage > 0,
+                enter = fadeIn(motion.fastEffectsSpec()) + scaleIn(motion.fastSpatialSpec(), initialScale = 0.7f),
+                exit = fadeOut(motion.fastEffectsSpec()) + scaleOut(motion.fastSpatialSpec(), targetScale = 0.7f),
+            ) {
+                FilledTonalIconButton(
+                    onClick = { onGoTo(pager.currentPage - 1) },
+                    enabled = enabled && ready,
+                    shapes = IconButtonDefaults.shapes(),
+                    modifier = Modifier.size(52.dp),
+                ) {
+                    VIconImage(
+                        VIcon.ArrowBack,
+                        stringResource(R.string.welcome_back),
+                        Modifier.size(22.dp),
+                    )
+                }
+            }
+            NextButton(
+                isLast = targetPage == last,
+                position = position,
+                enabled = enabled && ready,
+                modifier = buttonModifier,
+                onClick = { if (pager.currentPage == last) onStart() else onGoTo(pager.currentPage + 1) },
+            )
         }
     }
 }
@@ -199,49 +425,116 @@ private fun Modifier.parallax(offset: () -> Float, amount: Float) = graphicsLaye
     val o = offset()
     translationX = o * size.width * amount
     alpha = (1f - abs(o) * 1.4f).coerceIn(0f, 1f)
-    val s = 1f - .06f * abs(o).coerceAtMost(1f)
-    scaleX = s; scaleY = s
+    val s = 1f - .05f * abs(o).coerceAtMost(1f)
+    scaleX = s
+    scaleY = s
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun IntroText(title: Int, body: Int, color: Color, offset: () -> Float) {
+private fun IntroText(
+    tag: Int,
+    title: Int,
+    body: Int,
+    tone: Int,
+    chips: List<FeatureChipSpec>,
+    color: Color,
+    offset: () -> Float,
+) {
+    val cs = MaterialTheme.colorScheme
+    val tagBg = when (tone) {
+        1 -> cs.secondaryContainer
+        2 -> cs.tertiaryContainer
+        else -> cs.primaryContainer
+    }
+    val tagFg = when (tone) {
+        1 -> cs.onSecondaryContainer
+        2 -> cs.onTertiaryContainer
+        else -> cs.onPrimaryContainer
+    }
     Column(
-        Modifier.fillMaxSize().padding(top = HeroArea, start = 32.dp, end = 32.dp),
+        Modifier.fillMaxSize().padding(top = HeroArea, start = 28.dp, end = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        Surface(
+            shape = CircleShape,
+            color = tagBg,
+            contentColor = tagFg,
+            modifier = Modifier.parallax(offset, .14f),
+        ) {
+            Text(
+                stringResource(tag),
+                style = MaterialTheme.typography.labelLargeEmphasized,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+        }
+        Spacer(Modifier.height(14.dp))
         Text(
             stringResource(title),
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.headlineLargeEmphasized,
             color = color,
             textAlign = TextAlign.Center,
-            modifier = Modifier.parallax(offset, .2f),
+            modifier = Modifier.parallax(offset, .22f),
         )
         Spacer(Modifier.height(12.dp))
         Text(
             stringResource(body),
             style = MaterialTheme.typography.bodyLarge,
-            color = color.copy(alpha = .72f),
+            color = cs.onSurfaceVariant,
             textAlign = TextAlign.Center,
-            modifier = Modifier.parallax(offset, .45f),
+            modifier = Modifier.parallax(offset, .36f),
         )
+        if (chips.isNotEmpty()) {
+            Spacer(Modifier.height(22.dp))
+            FlowRow(
+                modifier = Modifier.parallax(offset, .48f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                chips.forEach { chip ->
+                    Surface(
+                        shape = CircleShape,
+                        color = cs.surfaceContainerHigh,
+                        contentColor = cs.onSurface,
+                        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.45f)),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            VIconImage(chip.icon, null, Modifier.size(16.dp), tint = tagFg)
+                            Text(
+                                stringResource(chip.labelRes),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
 private fun BrandIntro(active: Boolean, ready: Boolean, color: Color, offset: () -> Float, onFinished: () -> Unit) {
     Column(
-        Modifier.fillMaxSize().padding(horizontal = 32.dp).parallax(offset, .5f),
+        Modifier.fillMaxSize().padding(top = HeroArea, start = 28.dp, end = 28.dp).parallax(offset, .35f),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
     ) {
-        BrandPage(active, Modifier.fillMaxWidth().height(80.dp), onFinished = onFinished)
+        BrandPage(active, Modifier.fillMaxWidth().height(74.dp), onFinished = onFinished)
+        Spacer(Modifier.height(8.dp))
         Box(Modifier.height(72.dp), contentAlignment = Alignment.TopCenter) {
-            androidx.compose.animation.AnimatedVisibility(visible = ready, enter = fadeIn(tween(360, 120)) + slideInVertically(tween(360, 120)) { it / 3 }) {
+            val motion = MaterialTheme.motionScheme
+            androidx.compose.animation.AnimatedVisibility(
+                visible = ready,
+                enter = fadeIn(motion.slowEffectsSpec()) + slideInVertically(motion.slowSpatialSpec()) { it / 3 },
+            ) {
                 Text(
                     stringResource(R.string.welcome_body_1),
                     style = MaterialTheme.typography.titleMedium,
-                    color = color.copy(alpha = .72f),
+                    color = color.copy(alpha = .76f),
                     textAlign = TextAlign.Center,
                 )
             }
@@ -249,7 +542,10 @@ private fun BrandIntro(active: Boolean, ready: Boolean, color: Color, offset: ()
     }
 }
 
-/** One shape that morphs, spins and recolours between pages, carrying a cross-fading icon. */
+/**
+ * Single crisp M3 Expressive hero shape that morphs continuously at 120fps with zero per-frame allocations
+ * and zero sudden snap jumps at page settle. Tapping gives a tactile spring squish.
+ */
 @Composable
 private fun HeroMorph(position: () -> Float, modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
@@ -261,46 +557,84 @@ private fun HeroMorph(position: () -> Float, modifier: Modifier = Modifier) {
             if (a != null && b != null) Morph(a.normalized(), b.normalized()) else null
         }
     }
-    val containers = listOf(scheme.primaryContainer, scheme.secondaryContainer, scheme.tertiaryContainer)
-    val contents = listOf(scheme.onPrimaryContainer, scheme.onSecondaryContainer, scheme.onTertiaryContainer)
+    val containers = remember(scheme.primaryContainer, scheme.secondaryContainer, scheme.tertiaryContainer) {
+        listOf(scheme.primaryContainer, scheme.secondaryContainer, scheme.tertiaryContainer, WordmarkRed)
+    }
+    val contents = remember(scheme.onPrimaryContainer, scheme.onSecondaryContainer, scheme.onTertiaryContainer) {
+        listOf(scheme.onPrimaryContainer, scheme.onSecondaryContainer, scheme.onTertiaryContainer, Color.White)
+    }
     val reduced = vibe.tube.ui.theme.LocalReducedMotion.current
     val spin = remember { Animatable(0f) }
+    val tapSpin = remember { Animatable(0f) }
+    val tapBounce = remember { Animatable(1f) }
+    val motion = MaterialTheme.motionScheme
+    val bounce = motion.slowSpatialSpec<Float>()
+    val squish = motion.fastSpatialSpec<Float>()
+    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+
     LaunchedEffect(reduced) {
         if (reduced) return@LaunchedEffect
         while (true) {
-            spin.animateTo(spin.value + 360f, tween(24_000, easing = LinearEasing))
+            spin.animateTo(spin.value + 360f, tween(28_000, easing = LinearEasing))
         }
     }
     fun presence(pos: Float): Float {
         val i = floor(pos).toInt().coerceIn(0, Pages.lastIndex - 1)
-        val f = FastOutSlowInEasing.transform((pos - i).coerceIn(0f, 1f))
+        val f = (pos - i).coerceIn(0f, 1f)
         val a = if (specs[i] == null) 0f else 1f
         val b = if (specs[i + 1] == null) 0f else 1f
         return a + (b - a) * f
     }
-    Box(modifier, contentAlignment = Alignment.Center) {
-        Box(Modifier.fillMaxSize().drawWithCache {
-            val path = Path()
-            onDrawBehind {
-                val pos = position().coerceIn(0f, Pages.lastIndex.toFloat())
-                val shown = presence(pos)
-                if (shown <= .01f) return@onDrawBehind
-                val i = floor(pos).toInt().coerceIn(0, Pages.lastIndex - 1)
-                val f = FastOutSlowInEasing.transform((pos - i).coerceIn(0f, 1f))
-                val morph = morphs[i] ?: return@onDrawBehind
-                val from = (specs[i] ?: specs[i + 1])!!.tone
-                val to = (specs[i + 1] ?: specs[i])!!.tone
-                val fill = lerp(containers[from], containers[to], f)
-                val side = size.minDimension * .78f
-                morph.toComposePath(f, Size(side, side), path)
-                val pivot = Offset(side / 2, side / 2)
-                translate((size.width - side) / 2, (size.height - side) / 2) {
-                    scale(shown, pivot) {
-                        rotate(spin.value + pos * 72f, pivot) { drawPath(path, fill) }
+
+    Box(
+        modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+        ) {
+            if (reduced || presence(position()) < 0.5f) return@clickable
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            scope.launch {
+                tapBounce.animateTo(0.88f, squish)
+                tapBounce.animateTo(1f, bounce)
+            }
+            scope.launch {
+                tapSpin.animateTo(tapSpin.value + 36f, bounce)
+            }
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.fillMaxSize().drawWithCache {
+                val mainPath = Path()
+                val scratch = MutableCubic()
+                onDrawBehind {
+                    val pos = position().coerceIn(0f, Pages.lastIndex.toFloat())
+                    val shown = presence(pos)
+                    if (shown <= .005f) return@onDrawBehind
+                    val i = floor(pos).toInt().coerceIn(0, Pages.lastIndex - 1)
+                    val f = (pos - i).coerceIn(0f, 1f)
+                    val morph = morphs[i] ?: return@onDrawBehind
+                    val from = (specs[i] ?: specs[i + 1])?.tone ?: return@onDrawBehind
+                    val to = (specs[i + 1] ?: specs[i])?.tone ?: return@onDrawBehind
+                    val fill = lerp(containers[from], containers[to], f)
+                    val side = size.minDimension * .84f
+                    morph.toComposePath(f, Size(side, side), mainPath, scratch)
+                    val pivot = Offset(side / 2f, side / 2f)
+                    // Continuous breath scale across swipe (1.0 -> 0.94 -> 1.0) with zero settle discontinuity.
+                    val swipeBreath = 1f - 0.06f * sin(f * PI).toFloat()
+                    val finalScale = shown * swipeBreath * tapBounce.value
+                    val angle = spin.value + tapSpin.value + pos * 45f
+                    translate((size.width - side) / 2f, (size.height - side) / 2f) {
+                        scale(finalScale, pivot) {
+                            rotate(angle, pivot) {
+                                drawPath(mainPath, fill)
+                            }
+                        }
                     }
                 }
-            }
-        })
+            },
+        )
         specs.forEachIndexed { index, spec ->
             if (spec == null) return@forEachIndexed
             VIconImage(
@@ -308,11 +642,12 @@ private fun HeroMorph(position: () -> Float, modifier: Modifier = Modifier) {
                 null,
                 Modifier.size(64.dp).graphicsLayer {
                     val d = position() - index
-                    val a = (1f - abs(d) * 1.8f).coerceIn(0f, 1f)
+                    val a = (1f - abs(d) * 1.35f).coerceIn(0f, 1f)
                     alpha = a
-                    val s = .5f + .5f * a
-                    scaleX = s; scaleY = s
-                    rotationZ = -d * 90f
+                    val s = (0.76f + 0.24f * a) * tapBounce.value
+                    scaleX = s
+                    scaleY = s
+                    rotationZ = -d * 28f
                 },
                 tint = contents[spec.tone],
             )
@@ -321,12 +656,22 @@ private fun HeroMorph(position: () -> Float, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun PageDots(count: Int, position: () -> Float, color: Color, modifier: Modifier = Modifier) {
+private fun PageDots(
+    count: Int,
+    position: () -> Float,
+    color: Color,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val active = WordmarkRed
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
         repeat(count) { i ->
             Box(
                 Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = enabled, role = Role.Tab) { onSelect(i) }
+                    .padding(vertical = 8.dp)
                     .layout { measurable, constraints ->
                         val near = (1f - abs(position() - i)).coerceIn(0f, 1f)
                         val w = (8.dp + 18.dp * near).roundToPx()
@@ -337,8 +682,8 @@ private fun PageDots(count: Int, position: () -> Float, color: Color, modifier: 
                     .drawBehind {
                         val near = (1f - abs(position() - i)).coerceIn(0f, 1f)
                         drawRoundRect(
-                            lerp(color.copy(alpha = .22f), active, near),
-                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height / 2),
+                            lerp(color.copy(alpha = .24f), active, near),
+                            cornerRadius = CornerRadius(size.height / 2),
                         )
                     },
             )
@@ -349,43 +694,53 @@ private fun PageDots(count: Int, position: () -> Float, color: Color, modifier: 
 @Composable
 private fun NextButton(isLast: Boolean, position: () -> Float, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val press = remember { MutableInteractionSource() }
-    val width by animateDpAsState(
-        if (isLast) 200.dp else 64.dp,
-        spring(dampingRatio = .72f, stiffness = Spring.StiffnessMediumLow),
-        label = "nextWidth",
-    )
+    val motion = MaterialTheme.motionScheme
+    val width by animateDpAsState(if (isLast) 204.dp else 64.dp, motion.defaultSpatialSpec(), label = "nextWidth")
+    val restCorner by animateDpAsState(if (isLast) 32.dp else 20.dp, motion.defaultSpatialSpec(), label = "nextCorner")
     val label = stringResource(if (isLast) R.string.welcome_enter else R.string.welcome_next)
     Button(
         onClick = onClick,
         enabled = enabled,
-        shape = CircleShape,
+        shapes = ButtonDefaults.shapes(
+            shape = RoundedCornerShape(restCorner),
+            pressedShape = RoundedCornerShape(14.dp),
+        ),
         contentPadding = PaddingValues(0.dp),
         interactionSource = press,
-        modifier = modifier.width(width).height(64.dp).pressScale(press, .9f),
+        modifier = modifier.width(width).height(64.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = WordmarkRed, contentColor = Color.White,
-            disabledContainerColor = WordmarkRed, disabledContentColor = Color.White,
+            containerColor = WordmarkRed,
+            contentColor = Color.White,
+            disabledContainerColor = WordmarkRed,
+            disabledContentColor = Color.White,
         ),
     ) {
         AnimatedContent(
             targetState = isLast,
-            transitionSpec = { (fadeIn(tween(220, 90)) + scaleIn(tween(220, 90), .8f)) togetherWith (fadeOut(tween(90)) + scaleOut(tween(90), .8f)) },
+            transitionSpec = {
+                (fadeIn(motion.defaultEffectsSpec()) + scaleIn(motion.fastSpatialSpec(), .8f)) togetherWith
+                    (fadeOut(motion.fastEffectsSpec()) + scaleOut(motion.fastSpatialSpec(), .8f))
+            },
             label = "nextContent",
         ) { last ->
             if (last) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(label, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                     Spacer(Modifier.width(8.dp))
                     VIconImage(VIcon.ArrowForward, null, Modifier.size(22.dp))
                 }
             } else {
-                // The arrow nudges forward while a page is mid-swipe.
                 VIconImage(
                     VIcon.ArrowForward,
                     label,
                     Modifier.size(28.dp).graphicsLayer {
                         val frac = position() - floor(position())
-                        translationX = kotlin.math.sin(frac * Math.PI).toFloat() * 6.dp.toPx()
+                        translationX = sin(frac * PI).toFloat() * 6.dp.toPx()
                     },
                 )
             }
@@ -395,7 +750,7 @@ private fun NextButton(isLast: Boolean, position: () -> Float, enabled: Boolean,
 
 @Composable
 private fun BrandPage(active: Boolean, modifier: Modifier = Modifier, onFinished: () -> Unit = {}) {
-    val reveal = remember { androidx.compose.animation.core.Animatable(0f) }
+    val reveal = remember { Animatable(0f) }
     val reduced = vibe.tube.ui.theme.LocalReducedMotion.current
     LaunchedEffect(active) {
         if (!active) return@LaunchedEffect
@@ -404,15 +759,14 @@ private fun BrandPage(active: Boolean, modifier: Modifier = Modifier, onFinished
             onFinished()
             return@LaunchedEffect
         }
-
         reveal.snapTo(REVEAL_START)
-        reveal.animateTo(1f, tween(980, easing = androidx.compose.animation.core.LinearEasing))
+        reveal.animateTo(1f, tween(980, easing = LinearEasing))
         onFinished()
     }
     val style = MaterialTheme.typography.displaySmall.copy(
         fontFamily = vibe.tube.ui.components.BrandFont,
         fontWeight = FontWeight.Bold,
-        fontSize = 38.sp,
+        fontSize = 40.sp,
         color = WordmarkRed,
     )
     val rest = "ibeTube"

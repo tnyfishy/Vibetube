@@ -114,13 +114,15 @@ fun SwappingIcon(
     modifier: Modifier = Modifier,
     tint: Color = Color.Unspecified,
 ) {
+    val spatial = vibe.tube.ui.theme.VibeMotion.fastSpatial<Float>()
+    val effects = vibe.tube.ui.theme.VibeMotion.fastEffects<Float>()
     androidx.compose.animation.AnimatedContent(
         targetState = icon,
         transitionSpec = {
-            (androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180, delayMillis = 60)) +
-                androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(220, delayMillis = 40), initialScale = 0.55f)) togetherWith
-                (androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(90)) +
-                    androidx.compose.animation.scaleOut(androidx.compose.animation.core.tween(120), targetScale = 0.55f))
+            (androidx.compose.animation.fadeIn(effects) +
+                androidx.compose.animation.scaleIn(spatial, initialScale = 0.65f)) togetherWith
+                (androidx.compose.animation.fadeOut(effects) +
+                    androidx.compose.animation.scaleOut(spatial, targetScale = 0.65f))
         },
         label = "swappingIcon",
     ) { current -> VIconImage(current, contentDescription, modifier, tint = tint) }
@@ -128,6 +130,10 @@ fun SwappingIcon(
 
 internal object MissingImages {
     val urls: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    fun markMissing(url: String) {
+        if (urls.size >= 256) urls.clear()
+        urls.add(url)
+    }
 }
 
 @Composable
@@ -139,7 +145,13 @@ fun RemoteImage(
 ) {
     val context = LocalContext.current
     val reduced = LocalReducedMotion.current
-    val request = remember(url, reduced) { ImageRequest.Builder(context).data(url).crossfade(!reduced).build() }
+    val request = remember(url, reduced) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .precision(coil3.size.Precision.INEXACT)
+            .crossfade(if (reduced) 0 else 100)
+            .build()
+    }
     AsyncImage(model = request, contentDescription = contentDescription, modifier = modifier, contentScale = contentScale)
 }
 
@@ -155,7 +167,11 @@ fun RemoteImage(
     val candidates = remember(urls) { urls.filterNot { it in MissingImages.urls }.ifEmpty { urls } }
     var index by androidx.compose.runtime.remember(candidates) { androidx.compose.runtime.mutableIntStateOf(0) }
     val request = androidx.compose.runtime.remember(candidates, index, reduced) {
-        ImageRequest.Builder(context).data(candidates.getOrNull(index)).crossfade(if (reduced) 0 else 120).build()
+        ImageRequest.Builder(context)
+            .data(candidates.getOrNull(index))
+            .precision(coil3.size.Precision.INEXACT)
+            .crossfade(if (reduced) 0 else 100)
+            .build()
     }
     AsyncImage(
         model = request,
@@ -163,19 +179,22 @@ fun RemoteImage(
         modifier = modifier,
         contentScale = contentScale,
         onError = {
-            candidates.getOrNull(index)?.let { if (candidates.size > 1) MissingImages.urls.add(it) }
+            candidates.getOrNull(index)?.let { if (candidates.size > 1) MissingImages.markMissing(it) }
             if (index < candidates.lastIndex) index++
         },
     )
 }
 
+private val AVATAR_SIZE_REGEX = Regex("=s\\d+")
+private val AVATAR_DIM_REGEX = Regex("=w\\d+-h\\d+")
+
 fun upscaleAvatarUrl(url: String?, px: Int = 512): String? {
     if (url == null) return null
     val host = runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty()
     if (!(host.endsWith("googleusercontent.com") || host.endsWith("ggpht.com"))) return url
-    val sized = Regex("=s\\d+").replace(url, "=s$px")
+    val sized = AVATAR_SIZE_REGEX.replace(url, "=s$px")
     if (sized != url) return sized
-    return Regex("=w\\d+-h\\d+").replace(url, "=w$px-h$px")
+    return AVATAR_DIM_REGEX.replace(url, "=w$px-h$px")
 }
 
 @Composable
@@ -187,9 +206,12 @@ fun Avatar(url: String?, size: Dp, modifier: Modifier = Modifier, description: S
     var failed by androidx.compose.runtime.remember(channelId, url) { androidx.compose.runtime.mutableStateOf(false) }
     var attempt by androidx.compose.runtime.remember(channelId, url) { androidx.compose.runtime.mutableIntStateOf(0) }
     val original = (fallback ?: url)?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-    val actual = if (attempt == 0) upscaleAvatarUrl(original, (size.value * 4).toInt().coerceIn(128, 800)) else original
-    androidx.compose.runtime.LaunchedEffect(channelId, url, failed) {
-        if (channelId != null && (original == null || failed)) {
+    val actual = remember(original, attempt, size) {
+        if (attempt == 0) upscaleAvatarUrl(original, (size.value * 4).toInt().coerceIn(128, 800)) else original
+    }
+    val needsResolve = channelId != null && (original == null || failed)
+    if (needsResolve) {
+        androidx.compose.runtime.LaunchedEffect(channelId, url, failed) {
             val resolver = runCatching { dagger.hilt.android.EntryPointAccessors.fromApplication(context.applicationContext, AvatarDependencies::class.java).avatarResolver() }.getOrNull()
             val resolved = resolver?.resolve(channelId)
             if (resolved != null && resolved != original) { fallback = resolved; attempt = 0; failed = false }
@@ -200,7 +222,11 @@ fun Avatar(url: String?, size: Dp, modifier: Modifier = Modifier, description: S
             VIconImage(vibe.tube.ui.VIcon.AccountCircleFilled, description, Modifier.padding(size / 8), MaterialTheme.colorScheme.onSurfaceVariant)
             if (actual != null && !failed) {
                 val request = androidx.compose.runtime.remember(actual, reduced, attempt) {
-                    ImageRequest.Builder(context).data(actual).crossfade(if (reduced) 0 else 120).build()
+                    ImageRequest.Builder(context)
+                        .data(actual)
+                        .precision(coil3.size.Precision.INEXACT)
+                        .crossfade(if (reduced) 0 else 100)
+                        .build()
                 }
                 AsyncImage(model = request, contentDescription = description, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
                     onSuccess = { failed = false }, onError = { if (attempt < 1) attempt++ else failed = true })
@@ -306,53 +332,61 @@ fun ChannelMetaText(
     val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
     val views = androidx.compose.runtime.remember(viewCount, locale) { vibe.tube.ui.metadata.compactViews(viewCount, locale) }
     val hasBadge = badge != vibe.tube.youtube.model.ChannelBadge.None && !channel.isNullOrBlank()
-    val tail = rest.filterNotNull().filter { it.isNotBlank() }
-    val text = androidx.compose.ui.text.buildAnnotatedString {
-        var first = true
-        if (!channel.isNullOrBlank()) {
-            append(channel)
-            if (hasBadge) {
-                append(" ")
-                appendInlineContent("channelBadge", "✓")
+    val text = androidx.compose.runtime.remember(channel, hasBadge, views, rest) {
+        val tail = rest.filterNotNull().filter { it.isNotBlank() }
+        androidx.compose.ui.text.buildAnnotatedString {
+            var first = true
+            if (!channel.isNullOrBlank()) {
+                append(channel)
+                if (hasBadge) {
+                    append("\u00A0")
+                    appendInlineContent("channelBadge", "✓")
+                }
+                first = false
             }
-            first = false
-        }
-        if (views != null) {
-            if (!first) append(" · ")
-            appendInlineContent("viewIcon", "▶")
-            append(views)
-            first = false
-        }
-        tail.forEach {
-            if (!first) append(" · ")
-            append(it)
-            first = false
+            if (views != null) {
+                if (!first) append("\u00A0· ")
+                appendInlineContent("viewIcon", "▶")
+                append(views)
+                first = false
+            }
+            tail.forEach {
+                if (!first) append("\u00A0· ")
+                append(it)
+                first = false
+            }
         }
     }
     val size = style.fontSize.takeIf { it.isSpecified } ?: 12.sp
-    val inline = if (hasBadge) {
-        mapOf(
-            "channelBadge" to androidx.compose.foundation.text.InlineTextContent(
-                androidx.compose.ui.text.Placeholder(size * 1.15f, size * 1.15f, androidx.compose.ui.text.PlaceholderVerticalAlign.TextCenter),
-            ) {
-                VIconImage(
-                    if (badge == vibe.tube.youtube.model.ChannelBadge.Artist) vibe.tube.ui.VIcon.ArtistBadge else vibe.tube.ui.VIcon.VerifiedFilled,
-                    null,
-                    Modifier.fillMaxSize(),
-                    tint = color,
+    val allInline = androidx.compose.runtime.remember(hasBadge, badge, views != null, size, color) {
+        buildMap {
+            if (hasBadge) {
+                put(
+                    "channelBadge",
+                    androidx.compose.foundation.text.InlineTextContent(
+                        androidx.compose.ui.text.Placeholder(size * 1.15f, size * 1.15f, androidx.compose.ui.text.PlaceholderVerticalAlign.TextCenter),
+                    ) {
+                        VIconImage(
+                            if (badge == vibe.tube.youtube.model.ChannelBadge.Artist) vibe.tube.ui.VIcon.ArtistBadge else vibe.tube.ui.VIcon.VerifiedFilled,
+                            null,
+                            Modifier.fillMaxSize(),
+                            tint = color,
+                        )
+                    },
                 )
-            },
-        )
-    } else {
-        emptyMap()
-    }
-    val allInline = inline.toMutableMap()
-    if (views != null) allInline["viewIcon"] = androidx.compose.foundation.text.InlineTextContent(
-        androidx.compose.ui.text.Placeholder(size * 0.8f, size * 1.2f, androidx.compose.ui.text.PlaceholderVerticalAlign.TextCenter),
-    ) {
-        // Glyph's visible edge sits at the placeholder's start so it lines up with the channel name above.
-        androidx.compose.foundation.layout.Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-            VIconImage(vibe.tube.ui.VIcon.ViewPlay, null, Modifier.fillMaxHeight(0.7f / 1.2f).aspectRatio(22f / 28f), tint = color)
+            }
+            if (views != null) {
+                put(
+                    "viewIcon",
+                    androidx.compose.foundation.text.InlineTextContent(
+                        androidx.compose.ui.text.Placeholder(size * 0.8f, size * 1.2f, androidx.compose.ui.text.PlaceholderVerticalAlign.TextCenter),
+                    ) {
+                        androidx.compose.foundation.layout.Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
+                            VIconImage(vibe.tube.ui.VIcon.ViewPlay, null, Modifier.fillMaxHeight(0.7f / 1.2f).aspectRatio(22f / 28f), tint = color)
+                        }
+                    },
+                )
+            }
         }
     }
     Text(text, modifier = modifier, style = style, color = color, minLines = minLines, maxLines = maxLines, overflow = TextOverflow.Ellipsis, inlineContent = allInline)
@@ -360,13 +394,15 @@ fun ChannelMetaText(
 
 @Composable
 private fun CaptionGlyph(selected: Boolean, label: String, modifier: Modifier, tint: Color) {
-    val reduced = LocalReducedMotion.current
-    val fill = androidx.compose.animation.core.animateFloatAsState(if (selected) 1f else 0f,
-        androidx.compose.animation.core.tween(if (reduced) 0 else 230), label = "captionFill")
+    val fill = androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = vibe.tube.ui.theme.VibeMotion.fastEffects(),
+        label = "captionFill",
+    )
     androidx.compose.foundation.layout.Box(modifier) {
         VIconImage(vibe.tube.ui.VIcon.ClosedCaption, label, Modifier.fillMaxSize(), tint)
-        VIconImage(vibe.tube.ui.VIcon.ClosedCaptionFilled, null, Modifier.fillMaxSize().then(Modifier.drawWithContent {
+        VIconImage(vibe.tube.ui.VIcon.ClosedCaptionFilled, null, Modifier.fillMaxSize().drawWithContent {
             clipRect(top = size.height * (1f - fill.value)) { this@drawWithContent.drawContent() }
-        }), tint)
+        }, tint)
     }
 }

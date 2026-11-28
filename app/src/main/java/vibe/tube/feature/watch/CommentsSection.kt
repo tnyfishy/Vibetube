@@ -32,6 +32,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -210,21 +214,53 @@ fun CommentItem(
             }
             // A comment in another language shows in Vietnamese, with a toggle back to what was written.
             val translator = LocalCommentTranslator.current
-            var translation by remember(comment.id, comment.text) { mutableStateOf<vibe.tube.data.translate.Translation?>(null) }
+            // AI translates only when it is on and a Gemini key is saved; otherwise the default translator does, quietly.
+            val keyConfigured = translator?.keyConfigured?.let { it.collectAsStateWithLifecycle().value } ?: false
+            val aiEnabled = vibe.tube.ui.components.LocalAiEnabled.current && keyConfigured
+            val commentLifecycle = LocalLifecycleOwner.current.lifecycle
+            val configurationRevision = translator?.configurationRevision?.let { it.collectAsStateWithLifecycle().value } ?: 0
+            var translation by remember(comment.id, comment.text, aiEnabled, configurationRevision) { mutableStateOf<vibe.tube.data.translate.Translation?>(null) }
+            var translationFailed by remember(comment.id, aiEnabled, configurationRevision) { mutableStateOf(false) }
+            var translationLoading by remember(comment.id, aiEnabled, configurationRevision) { mutableStateOf(false) }
+            var translationRetry by remember(comment.id) { androidx.compose.runtime.mutableIntStateOf(0) }
             var showOriginal by androidx.compose.runtime.saveable.rememberSaveable(comment.id) { mutableStateOf(false) }
-            if (translator != null && translator.needsTranslation(comment.text)) LaunchedEffect(comment.id, comment.text) {
-                translation = translator.translate(comment.text)
+            if (translator != null && translator.needsTranslation(comment.text)) LaunchedEffect(comment.id, comment.text, aiEnabled, configurationRevision, translationRetry, commentLifecycle) {
+                commentLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    if (translation == null) {
+                        translationFailed = false
+                        translationLoading = true
+                        try { translation = translateWithEmojis(comment.text, comment.emojis) { translator.translate(it) }; translationFailed = aiEnabled && translation == null }
+                        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) {
+                            translationFailed = true
+                            android.util.Log.w("AITranslate", "Comment translation failed: ${(e as? vibe.tube.data.ai.SummaryException)?.failure ?: e.javaClass.simpleName}")
+                        }
+                        finally { translationLoading = false }
+                    }
+                }
             }
             val translated = translation?.takeIf { !showOriginal }
-            Text(vibe.tube.ui.metadata.highlightMentions(vibe.tube.ui.metadata.interactiveText(translated?.text ?: comment.text, onSeek = LocalMediaSeek.current, links = if (translated == null) comment.links else emptyList()), if (vibe.tube.ui.theme.LocalClassicPalette.current) androidx.compose.ui.graphics.Color.Red else MaterialTheme.colorScheme.primary, onOpenAuthor ?: actions::openChannel), style = MaterialTheme.typography.bodyMedium)
+            CommentBody(
+                vibe.tube.ui.metadata.highlightMentions(vibe.tube.ui.metadata.interactiveText(translated?.text ?: comment.text, onSeek = LocalMediaSeek.current, links = if (translated == null) comment.links else emptyList()), if (vibe.tube.ui.theme.LocalClassicPalette.current) androidx.compose.ui.graphics.Color.Red else MaterialTheme.colorScheme.primary, onOpenAuthor ?: actions::openChannel),
+                if (translated == null) comment.emojis else translatedEmojis(translated.text, comment.emojis),
+            )
             translation?.let {
                 Text(
-                    stringResource(if (showOriginal) R.string.comment_translate else R.string.comment_show_original),
+                    stringResource(if (it.isAi) {
+                        if (showOriginal) R.string.comment_ai_translate else R.string.comment_ai_show_original
+                    } else if (showOriginal) R.string.comment_translate else R.string.comment_show_original),
                     Modifier.padding(top = 2.dp).clickable { showOriginal = !showOriginal },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
+            if (translationFailed && aiEnabled) Text(
+                stringResource(R.string.comment_ai_retry),
+                Modifier.padding(top = 2.dp).clickable { translationRetry++ },
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
+            )
+            else if (translationLoading) Text(stringResource(if (aiEnabled) R.string.comment_ai_loading else R.string.comment_translating),
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(0.dp), verticalAlignment = Alignment.CenterVertically) {
                 val rate = LocalRateComment.current
                 val busy = comment.id in LocalBusyComments.current
@@ -239,7 +275,7 @@ fun CommentItem(
                     vibe.tube.ui.components.SelectableSymbol(VIcon.ThumbUp, VIcon.ThumbUpFilled, comment.isLiked,
                         stringResource(R.string.action_like), Modifier.size(Sizing.iconSmall),
                         if (comment.isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                    val count = comment.likeCountText?.let { compactCount(it) ?: it }.orEmpty()
+                    val count = comment.likeCountText?.let { localizedCount(it) ?: it }.orEmpty()
                     Text(count, Modifier.padding(start = 4.dp).width(36.dp), maxLines = 1, softWrap = false,
                         color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelSmall.copy(fontSize = (if (count.length >= 5) 9 else 11).sp, fontFeatureSettings = "tnum"))
                 }
@@ -256,7 +292,7 @@ fun CommentItem(
                     vibe.tube.ui.components.TooltipIconButton(VIcon.Reply, stringResource(R.string.comment_reply), { if (!signedIn) notice(R.string.msg_login_required, null) else input?.reply(comment) { text, done -> if (replyHandler != null) replyHandler(comment, text, done) else onReply(text, done) } }, modifier = Modifier.padding(start = 6.dp).size(40.dp), enabled = !busy, iconSize = Sizing.iconSmall)
                 }
                 if (comment.creatorHeart || comment.heartAction != null) {
-                    androidx.compose.material3.IconButton(modifier = Modifier.size(40.dp), onClick = { notice(R.string.comment_creator_heart_notice, VIcon.HeartSmile) }) {
+                    androidx.compose.material3.IconButton(modifier = Modifier.size(40.dp), onClick = { notice(R.string.comment_creator_heart_notice, VIcon.HeartSmile) }, shapes = androidx.compose.material3.IconButtonDefaults.shapes()) {
                         androidx.compose.foundation.layout.Box(Modifier.size(28.dp)) {
                             VIconImage(VIcon.HeartSmile, stringResource(R.string.comment_creator_heart), Modifier.size(24.dp).align(Alignment.Center),
                                 if (comment.creatorHeart) vibe.tube.ui.components.WordmarkRed else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -291,7 +327,7 @@ fun CommentItem(
                     Text(" · ")
                 }
                 Text(if (replies?.expanded == true) stringResource(R.string.comment_hide_replies)
-                    else stringResource(R.string.comment_show_replies, compactCount(comment.replyCountText).orEmpty()))
+                    else stringResource(R.string.comment_show_replies, localizedCount(comment.replyCountText).orEmpty()))
                 VIconImage(if (replies?.expanded == true) VIcon.KeyboardControlKey else VIcon.ChevronRight, null, Modifier.size(20.dp).padding(top = if (replies?.expanded == true) 3.dp else 0.dp))
             }
         }
@@ -320,7 +356,7 @@ fun CommentsTitleRow(
     var menu by remember { mutableStateOf(false) }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Text(
-            compactCount(state.totalText)?.let { stringResource(R.string.comments_title_with_total, it) } ?: stringResource(R.string.comments_title),
+            localizedCount(state.totalText)?.let { stringResource(R.string.comments_title_with_total, it) } ?: stringResource(R.string.comments_title),
             style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.weight(1f),
         )
@@ -330,7 +366,7 @@ fun CommentsTitleRow(
                     VIconImage(VIcon.Sort, null)
                     Text(state.sorts.firstOrNull { it.selected }?.title ?: stringResource(R.string.comments_sort), Modifier.padding(start = Spacing.sm))
                 }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)) {
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = vibe.tube.ui.theme.VibeShape.menu) {
                     state.sorts.forEach { sort ->
                         DropdownMenuItem(text = { Text(sort.title) }, onClick = { menu = false; onSort(sort) })
                     }
@@ -374,6 +410,17 @@ fun CommentComposer(
 ) {
     val localDraft = androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     var draft by (draftState ?: localDraft)
+    val textState = androidx.compose.foundation.text.input.rememberTextFieldState(initialText = draft)
+    LaunchedEffect(draft) {
+        if (textState.text.toString() != draft) {
+            textState.edit { replace(0, length, draft) }
+        }
+    }
+    LaunchedEffect(textState) {
+        androidx.compose.runtime.snapshotFlow { textState.text.toString() }.collect { current ->
+            if (draft != current) draft = current
+        }
+    }
     var focused by remember { mutableStateOf(false) }
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val requester = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -383,19 +430,29 @@ fun CommentComposer(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
             Avatar(LocalCurrentUserAvatar.current, 32.dp)
             OutlinedTextField(
-                value = draft, onValueChange = { draft = it },
+                state = textState,
                 modifier = Modifier.weight(1f).focusRequester(requester).onFocusChanged {
                     val lost = focused && !it.isFocused
                     focused = it.isFocused
                     if (lost) onDismiss()
                 },
-                placeholder = { androidx.compose.animation.AnimatedContent(placeholder, label = "commentHint") { hint -> Text(hint, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) } }, enabled = !posting,
-                trailingIcon = { androidx.compose.material3.IconButton(enabled = draft.isNotBlank() && !posting,
-                    onClick = { onPost(draft) { draft = ""; focusManager.clearFocus(); onDismiss() } }) {
+                placeholder = { androidx.compose.animation.AnimatedContent(placeholder, label = "commentHint") { hint -> Text(hint, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) } },
+                enabled = !posting,
+                trailingIcon = { androidx.compose.material3.IconButton(enabled = textState.text.isNotBlank() && !posting,
+                    onClick = {
+                        val content = textState.text.toString()
+                        onPost(content) {
+                            draft = ""
+                            textState.edit { replace(0, length, "") }
+                            focusManager.clearFocus()
+                            onDismiss()
+                        }
+                    }, shapes = androidx.compose.material3.IconButtonDefaults.shapes()) {
                     VIconImage(R.drawable.ic_send, postLabel, Modifier.size(22.dp))
                 } },
                 textStyle = MaterialTheme.typography.bodyMedium,
-                minLines = 1, maxLines = 5, shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                lineLimits = androidx.compose.foundation.text.input.TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 5),
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
             )
         }
 
@@ -457,5 +514,11 @@ fun CommentsEmptyStates(state: CommentsUiState, onRetry: () -> Unit) {
     }
 }
 
-fun compactCount(text: String?): String? =
-    vibe.tube.ui.metadata.compactViews(text, java.util.Locale.US)
+fun compactCount(text: String?, locale: java.util.Locale = java.util.Locale.US): String? =
+    vibe.tube.ui.metadata.compactViews(text, locale)
+
+@Composable
+fun localizedCount(text: String?): String? {
+    val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0] ?: java.util.Locale.getDefault()
+    return compactCount(text, locale)
+}

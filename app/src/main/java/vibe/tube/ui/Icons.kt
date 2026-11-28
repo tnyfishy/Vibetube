@@ -59,6 +59,7 @@ object VIcon {
     @DrawableRes val Lyrics: Int = R.drawable.ic_lyrics
     @DrawableRes val MoreVert: Int = R.drawable.ic_more_vert
     @DrawableRes val MusicNote: Int = R.drawable.ic_music_note
+    @DrawableRes val Headphones: Int = R.drawable.ic_headphones
     @DrawableRes val OpenInNew: Int = R.drawable.ic_open_in_new
     @DrawableRes val Share: Int = R.drawable.ic_share
     @DrawableRes val Comment: Int = R.drawable.ic_comment

@@ -1,17 +1,29 @@
 package vibe.tube.youtube
 
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import vibe.tube.player.sabr.core.SabrEvent
+import vibe.tube.player.sabr.core.SabrSessionState
+import vibe.tube.player.sabr.core.SabrStreamController
 import vibe.tube.player.sabr.integration.SabrFormat
 import vibe.tube.player.sabr.integration.SabrOffer
+import vibe.tube.player.sabr.network.SabrDataSource
+import vibe.tube.player.shouldAcceptDirectSabrFallback
 import vibe.tube.youtube.player.MediaPlanner
 import vibe.tube.youtube.player.PlanKind
 import vibe.tube.youtube.player.PrerollWait
@@ -147,5 +159,93 @@ class SabrPlanningTest {
     @Test
     fun theQualityMenuListsSabrHeights() {
         assertEquals(listOf(1080, 720, 480, 360), MediaPlanner.availableHeights(directMedia(360, offer)))
+    }
+
+    @Test
+    fun initialSabrRequestLeavesSelectedFormatIdsEmptyUntilInitialized() {
+        val state = vibe.tube.player.sabr.core.SabrSessionState().apply {
+            selectedVideoItag = 248
+            selectedVideoLmt = 100L
+            selectedAudioItag = 251
+            selectedAudioLmt = 200L
+        }
+        fun fieldNumbers(bytes: ByteArray): List<Int> {
+            val out = mutableListOf<Int>()
+            vibe.tube.player.sabr.proto.ProtobufReader(bytes).forEachField { out += it.fieldNumber }
+            return out
+        }
+        val initialFields = fieldNumbers(vibe.tube.player.sabr.core.SabrRequestBuilder.buildInitialRequest(state))
+        assertTrue("initial SABR request must omit selectedFormatIds (field 2)", 2 !in initialFields)
+        assertTrue("initial SABR request must include preferredAudioFormatIds (16)", 16 in initialFields)
+        assertTrue("initial SABR request must include preferredVideoFormatIds (17)", 17 in initialFields)
+
+        state.initializedFormats += 248
+        state.initializedFormats += 251
+        val followUpFields = fieldNumbers(vibe.tube.player.sabr.core.SabrRequestBuilder.buildFollowUpRequest(state))
+        assertEquals(2, followUpFields.count { it == 2 })
+    }
+
+    @Test
+    fun directSabrFallbackRejectsLowResWhenAutoOrHighResRequested() {
+        val muxed360 = MediaPlanner.plan(directMedia(360, null), maxHeight = null)!!
+        val muxed720 = MediaPlanner.plan(directMedia(720, null), maxHeight = null)!!
+        val media360 = directMedia(360, null)
+        val liveMedia = media360.copy(isLive = true)
+        val audioMedia = media360.copy(
+            muxed = emptyList(),
+            audioOnly = listOf(StreamFormat(140, "https://rr1.googlevideo.com/audio", "audio/mp4", "mp4a.40.2", 128_000, null, null, null, null, null, null, false, null)),
+        )
+        val audioPlan = MediaPlanner.plan(audioMedia, maxHeight = null, audioOnly = true)!!
+
+        assertFalse(shouldAcceptDirectSabrFallback(media360, muxed360, selectedHeight = null))
+        assertFalse(shouldAcceptDirectSabrFallback(media360, muxed360, selectedHeight = 1080))
+        assertTrue(shouldAcceptDirectSabrFallback(directMedia(720, null), muxed720, selectedHeight = null))
+        assertTrue(shouldAcceptDirectSabrFallback(media360, muxed360, selectedHeight = 360))
+        assertTrue(shouldAcceptDirectSabrFallback(audioMedia, audioPlan, selectedHeight = null))
+        assertTrue(shouldAcceptDirectSabrFallback(liveMedia, muxed360, selectedHeight = null))
+    }
+
+    @Test
+    fun medialessAttestationPendingRefreshesPoTokenAndFailsFastAfterSecondStrike() = runBlocking {
+        // UMP part 58 (STREAM_PROTECTION_STATUS), length 2, payload [0x08, 0x02] (status=ATTESTATION_PENDING)
+        val pendingFrame = byteArrayOf(58, 2, 0x08, 0x02)
+        val server = MockWebServer().apply { start() }
+        try {
+            repeat(2) {
+                server.enqueue(
+                    MockResponse.Builder()
+                        .code(200)
+                        .addHeader("Content-Type", "application/vnd.yt-ump")
+                        .body(okio.Buffer().write(pendingFrame))
+                        .build(),
+                )
+            }
+            val http = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).build()
+            val state = SabrSessionState().apply {
+                streamingUrl = server.url("/videoplayback?sabr=1").toString()
+                videoId = "vid"
+                durationMs = 120_000L
+                selectedAudioItag = 140
+                selectedVideoItag = 137
+                cpn = "cpn"
+            }
+            val controller = SabrStreamController(SabrDataSource("ua", http), state)
+            val events = mutableListOf<SabrEvent>()
+            val collector = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+                controller.events.toList(events)
+            }
+            controller.startSession()
+            assertTrue(events.any { it is SabrEvent.AttestationNeeded && it.required })
+            assertTrue(events.none { it is SabrEvent.Error })
+
+            controller.requestNextSegments()
+            val fatal = events.filterIsInstance<SabrEvent.Error>().lastOrNull()
+            assertNotNull(fatal)
+            assertFalse(fatal!!.recoverable)
+            assertEquals(-3, fatal.code)
+            collector.cancel()
+        } finally {
+            server.close()
+        }
     }
 }

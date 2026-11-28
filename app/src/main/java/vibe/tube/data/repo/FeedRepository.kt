@@ -10,8 +10,12 @@ class FeedRepository(
     private val provider: YouTubeProvider,
     private val env: FeedEnvironment,
     guestHistory: LocalHistoryRepository? = null,
+    private val seenShorts: SeenShorts? = null,
 ) {
     private val guest = guestHistory?.let { GuestRecommendations(provider, it) }
+
+    @Volatile
+    private var guestHomeEmptyUntilMs: Long = 0L
 
     private fun controller(spec: FeedSpec, scope: CoroutineScope) = FeedController(spec, env, scope)
 
@@ -22,7 +26,34 @@ class FeedRepository(
             requiresAuth = true,
             cacheable = true,
             expectsContent = true,
-            guestFetch = { c, t -> guest?.page(c, t) ?: provider.trending(c, t) },
+            guestFetch = { c, t ->
+                if (t != null && GuestRecommendations.owns(t)) {
+                    guest?.page(c, t) ?: provider.trending(c, t)
+                } else if (t == null && env.clock.nowMillis() < guestHomeEmptyUntilMs) {
+                    guest?.page(c, null) ?: provider.trending(c, null)
+                } else {
+                    val remote = try {
+                        provider.guestHome(c, t)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (t == null) {
+                        if (remote != null && remote.items.isNotEmpty()) {
+                            guestHomeEmptyUntilMs = 0L
+                            remote
+                        } else {
+                            guestHomeEmptyUntilMs = env.clock.nowMillis() + GUEST_HOME_EMPTY_TTL_MS
+                            guest?.page(c, null) ?: provider.trending(c, null)
+                        }
+                    } else if (remote != null) {
+                        remote
+                    } else {
+                        guest?.page(c, t) ?: provider.trending(c, t)
+                    }
+                }
+            },
         ) { c, t -> provider.home(c, t) },
         scope,
     )
@@ -40,14 +71,23 @@ class FeedRepository(
     )
 
     fun shorts(scope: CoroutineScope) = controller(
-        FeedSpec("shorts", requiresAuth = false, cacheable = false, expectsContent = true) { c, t -> provider.shorts(c, t).let { page -> page.copy(items = page.items.filter { item ->
-            if (item !is vibe.tube.youtube.model.VideoItem) true else {
-                val count = vibe.tube.ui.metadata.compactViews(item.viewCountText, java.util.Locale.US)
-                val number = count?.toDoubleOrNull()
-                number == null || number >= 1000
+        FeedSpec("shorts", requiresAuth = false, cacheable = false, expectsContent = true) { c, t ->
+            // A short this device has shown before is never served again; a page that held only those is skipped.
+            var page = provider.shorts(c, t)
+            var items = shortsWorthShowing(page.items)
+            repeat(SHORTS_SKIP_PAGES) {
+                val next = page.continuation
+                if (items.isNotEmpty() || next == null) return@repeat
+                page = provider.shorts(c, next)
+                items = shortsWorthShowing(page.items)
             }
-        }) } }, scope,
+            page.copy(items = items)
+        }, scope,
     )
+
+    private fun shortsWorthShowing(items: List<vibe.tube.youtube.model.FeedItem>) = items.filter { item ->
+        item !is vibe.tube.youtube.model.VideoItem || seenShorts?.contains(item.id) != true
+    }
 
     fun history(scope: CoroutineScope) = controller(
         FeedSpec("history", requiresAuth = true, cacheable = true) { c, t -> provider.history(c, t) }, scope,
@@ -102,3 +142,6 @@ class FeedRepository(
         scope,
     )
 }
+
+private const val SHORTS_SKIP_PAGES = 3
+private const val GUEST_HOME_EMPTY_TTL_MS = 15 * 60_000L

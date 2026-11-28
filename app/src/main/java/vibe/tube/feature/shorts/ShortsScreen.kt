@@ -1,5 +1,6 @@
 package vibe.tube.feature.shorts
 
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import vibe.tube.feature.watch.clearFocusOnOutsideTap
 
 import androidx.compose.animation.AnimatedVisibility
@@ -87,7 +88,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -104,7 +105,7 @@ import vibe.tube.data.repo.FeedPhase
 import vibe.tube.feature.watch.CommentItem
 import vibe.tube.feature.watch.CommentsEmptyStates
 import vibe.tube.feature.watch.CommentsHeader
-import vibe.tube.feature.watch.compactCount
+import vibe.tube.feature.watch.localizedCount
 import vibe.tube.player.ShortsPlayState
 import vibe.tube.player.ShortsPlayer
 import vibe.tube.ui.VIcon
@@ -144,6 +145,7 @@ fun ShortsScreen(onLogin: () -> Unit, viewModel: ShortsViewModel = hiltViewModel
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().background(surface).windowInsetsPadding(WindowInsets.statusBars))
         Box(Modifier.fillMaxSize().background(Color.Black)) {
+            val failure = feed.failure
             when {
                 videos.isNotEmpty() -> ShortsPager(
                     videos = videos,
@@ -155,8 +157,8 @@ fun ShortsScreen(onLogin: () -> Unit, viewModel: ShortsViewModel = hiltViewModel
                     bottomInset = bottomInset,
                     pickStamp = picked?.stamp,
                 )
-                feed.failure != null && feed.items.isEmpty() ->
-                    FeedMessage(feed.failure!!, onRetry = viewModel::refresh, onLogin = onLogin, modifier = Modifier.align(Alignment.Center))
+                failure != null && feed.items.isEmpty() ->
+                    FeedMessage(failure, onRetry = viewModel::refresh, onLogin = onLogin, modifier = Modifier.align(Alignment.Center))
                 feed.phase == FeedPhase.LoadingFirst || feed.phase == FeedPhase.Refreshing -> CenterLoading()
                 else -> StateMessage(VIcon.Info, stringResource(R.string.shorts_empty), null, modifier = Modifier.align(Alignment.Center))
             }
@@ -373,7 +375,7 @@ private fun ShortPage(
         if (active && playState.error) {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                 Text(stringResource(R.string.feed_error_generic_title), color = Color.White, style = MaterialTheme.typography.titleMedium)
-                androidx.compose.material3.FilledTonalButton(onClick = player::retry) { Text(stringResource(R.string.action_retry)) }
+                androidx.compose.material3.FilledTonalButton(onClick = player::retry, shapes = androidx.compose.material3.ButtonDefaults.shapes()) { Text(stringResource(R.string.action_retry)) }
             }
         }
 
@@ -448,24 +450,24 @@ private fun ShortPage(
                 ) {
                     val liked = meta?.liked == true
                     val disliked = meta?.disliked == true
-                    ShortAction(VIcon.ThumbUp, stringResource(R.string.action_like), compactCount(meta?.likeCount), filledIcon = VIcon.ThumbUpFilled, selected = liked) {
+                    ShortAction(VIcon.ThumbUp, stringResource(R.string.action_like), localizedCount(meta?.likeCount), filledIcon = VIcon.ThumbUpFilled, selected = liked) {
                         viewModel.toggleLike(video, onLogin)
                     }
                     ShortAction(
                         VIcon.ThumbDown,
                         stringResource(R.string.action_dislike),
-                        compactCount(meta?.dislikeCount) ?: stringResource(R.string.action_dislike),
+                        localizedCount(meta?.dislikeCount) ?: stringResource(R.string.action_dislike),
                         filledIcon = VIcon.ThumbDownFilled,
                         selected = disliked,
                     ) {
                         viewModel.toggleDislike(video, onLogin)
                     }
-                    ShortAction(VIcon.Comment, stringResource(R.string.comments_title), compactCount(meta?.commentsCount), onClick = onOpenComments)
+                    ShortAction(VIcon.Comment, stringResource(R.string.comments_title), localizedCount(meta?.commentsCount), onClick = onOpenComments)
                     ShortAction(VIcon.Share, stringResource(R.string.action_share), null) { actions.share(video) }
                     var moreOpen by remember { mutableStateOf(false) }
                     Box {
                         ShortAction(VIcon.MoreVert, stringResource(R.string.action_more), null) { moreOpen = true }
-                        androidx.compose.material3.DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
+                        androidx.compose.material3.DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }, shape = vibe.tube.ui.theme.VibeShape.menu) {
                             androidx.compose.material3.DropdownMenuItem(
                                 text = { Text(stringResource(R.string.action_download)) },
                                 leadingIcon = { VIconImage(VIcon.Download, null, Modifier.size(20.dp)) },
@@ -536,7 +538,7 @@ private fun ChannelRow(video: VideoItem, meta: ShortMeta?, viewModel: ShortsView
                     androidx.compose.material3.DropdownMenu(
                         expanded = collabMenu,
                         onDismissRequest = { collabMenu = false },
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
+                        shape = vibe.tube.ui.theme.VibeShape.menu,
                     ) {
                         collaborators.forEach { channel ->
                             val id = channel.id ?: return@forEach
@@ -632,13 +634,13 @@ private fun ShortAction(icon: Int, label: String, count: String?, filledIcon: In
                 VIconImage(icon, label, Modifier.size(26.dp), tint = Color.White)
             }
         }
-        if (count != null) {
-            Text(
-                count,
-                color = Color.White,
-                style = MaterialTheme.typography.labelMedium.copy(shadow = androidx.compose.ui.graphics.Shadow(Color.Black.copy(alpha = 0.6f), Offset(0f, 2f), 4f)),
-            )
-        }
+        // A button without a count keeps the count's line empty, so every button in the column sits the same distance apart.
+        Text(
+            count.orEmpty(),
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium.copy(shadow = androidx.compose.ui.graphics.Shadow(Color.Black.copy(alpha = 0.6f), Offset(0f, 2f), 4f)),
+            modifier = if (count == null) Modifier.clearAndSetSemantics { } else Modifier,
+        )
     }
 }
 
@@ -857,12 +859,7 @@ private fun ShortsCommentsSheet(video: VideoItem, meta: ShortMeta?, viewModel: S
     LaunchedEffect(video.id, meta?.loaded, meta?.commentsToken, auth) {
         if (meta?.loaded == true) comments.open(video.id, meta.commentsToken, meta.sorts, meta.commentsCount, authKey = auth.toString())
     }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
+    ShortsCommentsWindow(onDismiss) {
         val listState = rememberLazyListState()
         val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
         LaunchedEffect(listState, state.comments.size) {
@@ -873,7 +870,7 @@ private fun ShortsCommentsSheet(video: VideoItem, meta: ShortMeta?, viewModel: S
         }
         val input = remember(video.id) { vibe.tube.feature.watch.CommentInputState() }
         androidx.compose.runtime.CompositionLocalProvider(vibe.tube.feature.watch.LocalCommentInput provides input) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(0.72f)) {
+        Column(Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxWidth().weight(1f).clearFocusOnOutsideTap(focusManager),
@@ -889,7 +886,7 @@ private fun ShortsCommentsSheet(video: VideoItem, meta: ShortMeta?, viewModel: S
                 }
             } else {
                 item(key = "state") { CommentsEmptyStates(state, comments::retry) }
-                items(state.comments.size, key = { "c:${state.comments[it].id}" }) { index ->
+                items(state.comments.size, key = { "c:${state.comments[it].id}" }, contentType = { "short_comment" }) { index ->
                     val comment = state.comments[index]
                     androidx.compose.runtime.CompositionLocalProvider(
                         vibe.tube.feature.watch.LocalMediaSeek provides { ms ->

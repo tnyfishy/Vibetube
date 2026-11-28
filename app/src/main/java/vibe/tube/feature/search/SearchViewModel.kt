@@ -73,7 +73,7 @@ class SearchViewModel @Inject constructor(
 
     val suggestions: StateFlow<List<String>> = mutable
         .map { if (it.submitted == null) it.input.trim() else "" }
-        .debounce(200)
+        .debounce(120)
         .distinctUntilChanged()
         .flatMapLatest { q ->
             kotlinx.coroutines.flow.flow {
@@ -91,6 +91,7 @@ class SearchViewModel @Inject constructor(
     }
 
     fun onInput(text: String) {
+        if (text == mutable.value.input) return
         mutable.update { it.copy(input = text, submitted = null) }
         resultsJob?.cancel()
         controllerState.value = null
@@ -116,27 +117,30 @@ class SearchViewModel @Inject constructor(
         if (mutable.value.submitted != null) startSearch()
     }
 
-    val featuredChannel = MutableStateFlow<vibe.tube.youtube.model.ChannelItem?>(null)
-    val featuredVideos = MutableStateFlow<List<vibe.tube.youtube.model.VideoItem>>(emptyList())
+    private val _featuredChannel = MutableStateFlow<vibe.tube.youtube.model.ChannelItem?>(null)
+    val featuredChannel = _featuredChannel.asStateFlow()
+    private val _featuredVideos = MutableStateFlow<List<vibe.tube.youtube.model.VideoItem>>(emptyList())
+    val featuredVideos = _featuredVideos.asStateFlow()
     private var featuredJob: Job? = null
 
-    val featuredBusy = MutableStateFlow(false)
+    private val _featuredBusy = MutableStateFlow(false)
+    val featuredBusy = _featuredBusy.asStateFlow()
 
     /** Subscription state of the featured channel for the active account; null until it is known. */
-    val featuredSubscription: StateFlow<ChannelSubscription?> = combine(featuredChannel, subscriptions.states, session.context) { channel, known, ctx ->
+    val featuredSubscription: StateFlow<ChannelSubscription?> = combine(_featuredChannel, subscriptions.states, session.context) { channel, known, ctx ->
         channel?.let { known[(ctx?.scopeKey ?: FeedController.GUEST_SCOPE) to it.id] }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private fun scopeKey(): String = session.context.value?.scopeKey ?: FeedController.GUEST_SCOPE
 
     fun toggleFeatured(onLogin: () -> Unit) {
-        val channel = featuredChannel.value ?: return
+        val channel = _featuredChannel.value ?: return
         if (session.authState.value !is vibe.tube.account.AuthState.Verified) { onLogin(); return }
-        if (featuredBusy.value) return
+        if (_featuredBusy.value) return
         val scope = scopeKey()
         val current = subscriptions.get(scope, channel.id) ?: return
         viewModelScope.launch {
-            featuredBusy.value = true
+            _featuredBusy.value = true
             try {
                 optimisticToggle(
                     previous = current.subscribed,
@@ -145,12 +149,12 @@ class SearchViewModel @Inject constructor(
                     request = { actions.subscribe(channel.id, it) },
                 )
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { }
-            finally { featuredBusy.value = false }
+            finally { _featuredBusy.value = false }
         }
     }
 
     fun setFeaturedNotify(level: vibe.tube.youtube.model.NotifyLevel) {
-        val channel = featuredChannel.value ?: return
+        val channel = _featuredChannel.value ?: return
         val scope = scopeKey()
         val current = subscriptions.get(scope, channel.id) ?: return
         val params = current.notifyParams[level] ?: return
@@ -165,7 +169,7 @@ class SearchViewModel @Inject constructor(
     }
 
     fun refreshFeaturedSubscription() {
-        val channel = featuredChannel.value ?: return
+        val channel = _featuredChannel.value ?: return
         val scope = scopeKey()
         viewModelScope.launch {
             try {
@@ -175,10 +179,10 @@ class SearchViewModel @Inject constructor(
     }
 
     fun offerFeatured(channel: vibe.tube.youtube.model.ChannelItem) {
-        if (featuredChannel.value != null) return
+        if (_featuredChannel.value != null) return
         featuredJob?.cancel()
         featuredJob = viewModelScope.launch {
-            featuredChannel.value = channel
+            _featuredChannel.value = channel
             loadFeatured(channel)
         }
     }
@@ -190,12 +194,12 @@ class SearchViewModel @Inject constructor(
         val detail = try { provider.channel(actions.publicCall(), channel.id) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { android.util.Log.w("Search", "featured channel ${channel.id}: ${e.javaClass.simpleName} ${e.message}"); null }
         detail?.let { rememberSubscription(scope, channel.id, it) }
         val avatar = detail?.avatar?.let { listOf(vibe.tube.youtube.model.Thumb(it, 512, 512)) } ?: channel.avatars
-        featuredChannel.value = channel.copy(name = detail?.name?.ifBlank { channel.name } ?: channel.name, avatars = avatar, handle = detail?.handle ?: channel.handle,
+        _featuredChannel.value = channel.copy(name = detail?.name?.ifBlank { channel.name } ?: channel.name, avatars = avatar, handle = detail?.handle ?: channel.handle,
             // The search result carries the full "524 Tr người đăng ký"; the guest channel page only gives "524".
             subscriberText = channel.subscriberText ?: detail?.subscriberText)
         try {
             val avatarUrl = avatar.maxByOrNull { it.width }?.url
-            featuredVideos.value = provider.channelVideos(actions.publicCall(), channel.id, null).items.filterIsInstance<vibe.tube.youtube.model.VideoItem>().filterNot { it.isShort }.take(6).map { it.copy(channelName = it.channelName ?: channel.name, channelId = it.channelId ?: channel.id, channelAvatar = it.channelAvatar ?: avatarUrl) }
+            _featuredVideos.value = provider.channelVideos(actions.publicCall(), channel.id, null).items.filterIsInstance<vibe.tube.youtube.model.VideoItem>().filterNot { it.isShort }.take(6).map { it.copy(channelName = it.channelName ?: channel.name, channelId = it.channelId ?: channel.id, channelAvatar = it.channelAvatar ?: avatarUrl) }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { android.util.Log.w("Search", "featured videos ${channel.id}: ${e.javaClass.simpleName} ${e.message}") }
     }
 
@@ -206,14 +210,14 @@ class SearchViewModel @Inject constructor(
 
     private fun findFeatured(query: String, kind: SearchKind) {
         featuredJob?.cancel()
-        featuredChannel.value = null
-        featuredVideos.value = emptyList()
+        _featuredChannel.value = null
+        _featuredVideos.value = emptyList()
         if (kind != SearchKind.All) return
         featuredJob = viewModelScope.launch {
             try {
                 val candidates = provider.search(actions.publicCall().copy(auth = null), query, SearchKind.Channel, SearchSort.Relevance, null).items.filterIsInstance<vibe.tube.youtube.model.ChannelItem>()
                 val channel = pickFeaturedChannel(query, candidates) ?: return@launch
-                featuredChannel.value = channel
+                _featuredChannel.value = channel
                 loadFeatured(channel)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { }
         }
